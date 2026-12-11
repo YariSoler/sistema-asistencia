@@ -125,9 +125,33 @@ def proteger_solicitudes_con_csrf():
     )
     if valido:
         return None
+    # Never execute or replay the rejected POST. API callers can refresh the
+    # token through the existing endpoint and retry once; rotating it here
+    # would create races when several requests share a session.
     if request.path.startswith("/api/") or request.is_json:
         return jsonify(error="La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo."), 400
-    abort(400, description="La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo.")
+
+    # Browser forms restored from history can carry an expired token. Give the
+    # browser a fresh signed session and redirect to a safe GET instead of
+    # showing a raw 400 page. The rejected action is not executed.
+    session["_csrf_token"] = secrets.token_urlsafe(32)
+    if request.path == "/login" and request.method == "POST":
+        flash("La sesión del formulario venció. Vuelve a ingresar tus datos para continuar.")
+        response = redirect(url_for("login"), code=303)
+        response.headers["Cache-Control"] = "no-store, private"
+        return response
+    flash("La sesión del formulario venció. Revisa la página y vuelve a intentar la acción.")
+    response = redirect(url_for("panel" if session.get("usuario_id") else "login"), code=303)
+    response.headers["Cache-Control"] = "no-store, private"
+    return response
+
+
+@app.after_request
+def evitar_cache_formulario_login(response):
+    if request.path == "/login":
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 def iniciar_medicion_asistencia():
@@ -812,7 +836,35 @@ def buscar_operario_visita_por_identificacion(identificacion):
         return None, (jsonify(error="La identificación no corresponde a un operario."), 409)
     if (persona.get("estado") or "").strip().lower() != "activo":
         return None, (jsonify(error="El operario está inactivo."), 409)
+    abierto, error = consultar_asistencia_abierta_para_visita(persona["id"])
+    if error:
+        return None, error
+    if abierto:
+        return None, (jsonify(
+            error="Cierra primero la salida del proyecto abierto antes de registrar una visita.",
+            codigo="ASISTENCIA_ABIERTA_PARA_VISITA",
+        ), 409)
     return {key: persona.get(key) for key in ("id", "nombre", "cargo")}, None
+
+
+def consultar_asistencia_abierta_para_visita(trabajador_id):
+    """Returns whether a worker has an unfinished project shift."""
+    try:
+        rows = (
+            supabase.table("registros_asistencia")
+            .select("id")
+            .eq("trabajador_id", trabajador_id)
+            .is_("fecha_salida", "null")
+            .limit(1)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        app.logger.warning("No se pudo comprobar la entrada abierta antes de visita (%s).", type(exc).__name__)
+        return False, (jsonify(
+            error="No fue posible comprobar si el trabajador cerró su proyecto. Inténtalo de nuevo.",
+            codigo="ASISTENCIA_ABIERTA_NO_VERIFICABLE",
+        ), 503)
+    return bool(rows), None
 
 
 # =========================================================
@@ -2112,6 +2164,14 @@ def verificar_qr_coordinador_visita():
         return error
     if persona.get("perfil") != "coordinador" or persona.get("id") != coordinador.get("id"):
         return jsonify(error="El QR no corresponde al coordinador de esta sesión."), 403
+    abierto, error = consultar_asistencia_abierta_para_visita(coordinador["id"])
+    if error:
+        return error
+    if abierto:
+        return jsonify(
+            error="Cierra primero la salida del proyecto abierto antes de iniciar una visita.",
+            codigo="ASISTENCIA_ABIERTA_PARA_VISITA",
+        ), 409
     session["visita_coordinador_verificado_id"] = coordinador["id"]
     return jsonify(coordinador={"id": coordinador["id"], "nombre": persona["nombre"], "cargo": persona.get("cargo")})
 
@@ -2143,6 +2203,14 @@ def verificar_identificacion_coordinador_visita():
     titular = resultado.data[0]
     if str(titular.get("identificacion") or "").strip() != identificacion.strip():
         return jsonify(error="La identificación no corresponde al coordinador autenticado."), 403
+    abierto, error = consultar_asistencia_abierta_para_visita(coordinador["id"])
+    if error:
+        return error
+    if abierto:
+        return jsonify(
+            error="Cierra primero la salida del proyecto abierto antes de iniciar una visita.",
+            codigo="ASISTENCIA_ABIERTA_PARA_VISITA",
+        ), 409
     session["visita_coordinador_verificado_id"] = coordinador["id"]
     return jsonify(coordinador={"id": coordinador["id"], "nombre": titular.get("nombre")})
 
@@ -2161,6 +2229,14 @@ def buscar_operario_visita():
             return error
         if (persona.get("perfil") or "").strip().lower() != "trabajador":
             return jsonify(error="El QR no corresponde a un operario."), 409
+        abierto, error = consultar_asistencia_abierta_para_visita(persona["id"])
+        if error:
+            return error
+        if abierto:
+            return jsonify(
+                error="Cierra primero la salida del proyecto abierto antes de agregar al trabajador a una visita.",
+                codigo="ASISTENCIA_ABIERTA_PARA_VISITA",
+            ), 409
         return jsonify(operario={key: persona.get(key) for key in ("id", "nombre", "cargo")})
     operario, error = buscar_operario_visita_por_identificacion(datos.get("identificacion"))
     if error:
@@ -2198,6 +2274,20 @@ def registrar_visita_tecnica():
         if error:
             return error
         participante_id = operario["id"]
+
+    # Repeat this check at the write boundary. The earlier QR/identification
+    # lookup is only a usability aid and can become stale before registration.
+    for persona_id in dict.fromkeys((coordinador["id"], participante_id)):
+        if persona_id is None:
+            continue
+        abierto, error = consultar_asistencia_abierta_para_visita(persona_id)
+        if error:
+            return error
+        if abierto:
+            return jsonify(
+                error="Cierra primero la salida del proyecto abierto antes de registrar una visita.",
+                codigo="ASISTENCIA_ABIERTA_PARA_VISITA",
+            ), 409
 
     evento, error = validar_evento_offline(
         datos, "visita", coordinador["id"], participante_id, proyecto=proyecto
