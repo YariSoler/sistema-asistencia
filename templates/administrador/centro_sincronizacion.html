@@ -1,0 +1,188 @@
+{% extends "administrador/base.html" %}
+{% block title %}Centro de sincronización{% endblock %}
+{% block head_extra %}<meta name="csrf-token" content="{{ csrf }}">{% endblock %}
+{% block content %}
+<section class="sync-center" aria-labelledby="sync-title">
+  <header class="sync-heading">
+    <div><p class="eyebrow">Excel 365 · SharePoint</p><h1 id="sync-title">Centro de sincronización</h1><p>Supabase guarda cada registro. El Worker y el Cron existentes lo envían automáticamente a Excel.</p></div>
+  </header>
+  <p id="sync-message" class="sync-message" role="status" aria-live="polite"></p>
+  <section class="sync-overview" aria-label="Estado de sincronización">
+    <div class="sync-status-card"><span>Estado general</span><strong id="overall-status">Consultando…</strong></div>
+    <div class="sync-counts">
+      <article><span>Confirmados en Excel</span><strong id="count-sincronizado">—</strong></article>
+      <article><span>En cola automática</span><strong id="count-pendiente">—</strong></article>
+      <article><span>Último intento del Worker</span><strong id="last-worker-short">—</strong></article>
+    </div>
+    <div class="sync-times"><p>Última ejecución consultable del Worker: <strong id="last-worker">No registrada</strong></p><p>Última sincronización confirmada: <strong id="last-confirmed">—</strong></p></div>
+  </section>
+  <details class="sync-history-disclosure"><summary>Historial de ejecuciones del Worker · mostrar u ocultar</summary>
+  <section class="table-card sync-runs-card" aria-labelledby="runs-title">
+    <h2 id="runs-title">Ejecuciones del Worker</h2>
+    <p id="runs-explanation">El historial se consulta en Supabase. Una ejecución sin cierre por más de cinco minutos se identifica como interrumpida.</p>
+    <div class="table-scroll"><table><thead><tr><th>Inicio</th><th>Fin</th><th>Resultado</th><th>Registros procesados</th><th>Detalle</th></tr></thead><tbody id="runs-body"><tr><td colspan="5">Consultando historial…</td></tr></tbody></table></div>
+  </section>
+  </details>
+  <details class="sync-maintenance sync-cleanup-disclosure">
+  <summary>Depuración de asistencia y eventos · mostrar u ocultar</summary>
+  <section class="table-card sync-cleanup-card attendance-cleanup-card" aria-labelledby="attendance-cleanup-title">
+    <h2 id="attendance-cleanup-title">Depuración de asistencia y eventos</h2>
+    <p>Retira de Supabase asistencias cerradas, entradas, salidas, visitas y sus eventos y controles. Excel conserva el histórico; las novedades y los datos maestros quedan fuera.</p>
+    <div class="sync-actions">
+      <button class="button" id="attendance-cleanup-preview" type="button">Vista previa trimestral</button>
+      <button class="button" id="attendance-cleanup-all-preview" type="button">Vista previa de todo el historial</button>
+    </div>
+    <div id="attendance-cleanup-result" class="sync-cleanup-result" role="status" aria-live="polite">Elige el periodo que quieres depurar. No se borra nada hasta confirmar.</div>
+    <button class="button button-primary" id="attendance-cleanup-execute" type="button" disabled>Ejecutar limpieza de asistencia</button>
+    <p class="sync-footnote">Esta herramienta no elimina novedades ni su historial, trabajadores, usuarios, credenciales, roles, permisos ni configuraciones. Las asistencias abiertas y las operaciones con el Worker activo se conservan. Para ejecutar, confirma que Excel mantiene el respaldo.</p>
+  </section>
+  </details>
+  <details class="sync-events-details" open>
+    <summary>Eventos de sincronización (<span id="events-total-count">0</span>)</summary>
+  <section class="table-card sync-events-card">
+    <div class="sync-filters">
+      <label>Trabajador <input id="filter-worker" type="search" placeholder="Nombre o identificación"></label>
+      <label>Fecha <input id="filter-date" type="date"></label>
+      <span class="muted" id="auto-refresh-label">Actualización automática cada 3 segundos</span>
+    </div>
+    <div class="table-scroll"><table><thead><tr><th>Trabajador</th><th>Fecha</th><th>Operación</th><th>Estado</th><th>Último intento</th></tr></thead><tbody id="events-body"><tr><td colspan="5">Consultando Supabase…</td></tr></tbody></table></div>
+    <p class="sync-footnote" id="partial-warning" hidden>La lista alcanzó el límite de consulta; el estado general no se considera completo.</p>
+  </section>
+  </details>
+</section>
+<style>
+  .sync-center{display:grid;gap:18px}.sync-heading h1{margin:0}.sync-heading p:last-child{color:#68736c}.sync-overview,.sync-events-card,.sync-runs-card,.sync-center>.table-card:last-child{padding:20px}.sync-overview{display:grid;gap:16px;border:1px solid #dce5dc;border-radius:14px;background:#fff}.sync-status-card{display:flex;justify-content:space-between;align-items:center}.sync-status-card strong{padding:7px 12px;border-radius:999px;background:#e8f4e9}.sync-counts{display:grid;grid-template-columns:repeat(3,minmax(100px,1fr));gap:10px}.sync-counts article{display:grid;gap:8px;padding:14px;border-radius:10px;background:#f5f7f3}.sync-counts strong{font-size:22px}.sync-times{display:flex;justify-content:space-between;gap:18px;color:#5f6a62}.sync-times p{margin:0}.sync-filters{display:flex;flex-wrap:wrap;align-items:end;gap:12px;margin-bottom:16px}.sync-filters label{display:grid;gap:5px;font-size:13px}.sync-filters input{min-height:40px;padding:7px 10px;border:1px solid #d5ded5;border-radius:8px;background:#fff}.table-scroll{overflow:auto}.table-scroll table{width:100%;border-collapse:collapse}.table-scroll th,.table-scroll td{text-align:left;padding:11px 9px;border-bottom:1px solid #e5eae5;vertical-align:top}.sync-state{font-weight:650}.sync-message{margin:0}.sync-footnote{color:#59645c}.sync-runs-card h2{margin-top:0}.sync-status-interrupted{color:#a33}.sync-status-success{color:#26723c}@media(max-width:900px){.sync-times{display:grid}}@media(max-width:560px){.sync-counts{grid-template-columns:repeat(2,minmax(100px,1fr))}}
+.sync-actions{display:flex;flex-wrap:wrap;gap:10px}.sync-cleanup-card{padding:20px}.sync-cleanup-card h2{margin-top:0}.sync-cleanup-status{display:flex;flex-wrap:wrap;gap:16px;color:#59645c}.sync-cleanup-result{padding:14px;border-radius:10px;background:#f5f7f3;white-space:pre-line}.sync-cleanup-result[data-state="blocked"]{background:#fff5e6;color:#774b00}.sync-cleanup-result[data-state="ready"]{background:#e8f4e9;color:#205b31}.sync-cleanup-result ul{margin:6px 0 10px;padding-left:22px}.sync-cleanup-card button:disabled{opacity:.6;cursor:not-allowed}
+.sync-events-details>summary,.sync-history-disclosure>summary,.sync-maintenance>summary{cursor:pointer;font-weight:650;color:#425a2b;padding:12px 16px;border:1px solid #dce5dc;border-radius:10px;background:#fff;list-style:disclosure-closed}.sync-events-details[open]>summary,.sync-history-disclosure[open]>summary,.sync-maintenance[open]>summary{list-style:disclosure-open;margin-bottom:10px}.sync-events-details>summary span{font-variant-numeric:tabular-nums}.sync-events-card{border:1px solid #dce5dc;border-radius:14px;background:#fff}.sync-history-disclosure:not([open])>:not(summary),.sync-maintenance:not([open])>:not(summary){display:none!important}.sync-cleanup-disclosure>summary{background:#f8faf6}
+</style>
+<script>
+(() => {
+  const csrf = document.querySelector('meta[name="csrf-token"]')?.content || "";
+  const message = document.getElementById("sync-message");
+  let events = [];
+  let loadInProgress = false;
+  const text = (el, value) => { if (el) el.textContent = value ?? ""; };
+  const attendanceCleanupResult = document.getElementById("attendance-cleanup-result");
+  let attendanceCleanupPreviewState = null;
+  const dateText = value => value ? new Date(value).toLocaleString("es-CO") : "—";
+  async function load({silent=false} = {}) {
+    if (loadInProgress || document.visibilityState === "hidden") return;
+    loadInProgress = true;
+    try {
+    if (!silent) text(message, "Consultando el estado actual…");
+    const response = await fetch("/api/planilla/sync-status", {headers: {"Accept":"application/json"}, cache:"no-store", credentials:"same-origin"});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "No se pudo consultar la cola.");
+    events = data.events || [];
+    const counts = data.counts || {};
+    const pendingCount = ["pendiente","procesando","reintentable","bloqueado","atencion","cuarentena"].reduce((sum,key)=>sum+Number(counts[key]||0),0);
+    const labels = {todo_sincronizado:"Todo entregado a Excel",pendiente:"Envío automático en curso",requiere_atencion:"Envío pendiente de recuperación",sin_eventos:"Esperando nuevos registros"};
+    text(document.getElementById("overall-status"), pendingCount ? labels.pendiente : labels[data.status] || "Estado no disponible");
+    text(document.getElementById("count-sincronizado"), counts.sincronizado ?? 0);
+    text(document.getElementById("count-pendiente"), pendingCount);
+    text(document.getElementById("last-worker-short"), data.lastWorkerRunAt ? dateText(data.lastWorkerRunAt) : "Aún sin ejecución");
+    text(document.getElementById("last-worker"), data.lastWorkerRunAt ? dateText(data.lastWorkerRunAt) : "Sin ejecuciones registradas; esto no significa que el Worker esté detenido.");
+    text(document.getElementById("last-confirmed"), dateText(data.lastConfirmedSyncAt));
+    const runsBody=document.getElementById("runs-body");runsBody.replaceChildren();
+    if(!data.workerRunHistoryAvailable){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=5;td.textContent="El historial aún no está instalado en Supabase. El estado del Worker no puede inferirse solo por la ausencia de una marca.";tr.append(td);runsBody.append(tr);}
+    else if(!(data.workerRuns||[]).length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=5;td.textContent="Todavía no hay ejecuciones registradas.";tr.append(td);runsBody.append(tr);}
+    else for(const run of data.workerRuns){const tr=document.createElement("tr");const statusLabels={success:"Correcta",no_events:"Sin eventos",with_errors:"Terminó con errores",interrupted:"Interrumpida",busy:"Otro ciclo estaba activo",failed:"Falló",inspection:"Conciliación de solo lectura",running:"En curso"};const values=[dateText(run.started_at),dateText(run.finished_at),statusLabels[run.status]||"Resultado no disponible",String(run.processed_count??0),run.resultDetail||"No hay más detalle disponible."];for(let i=0;i<values.length;i++){const td=document.createElement("td");td.textContent=values[i];if(i===2)td.className=run.status==="success"||run.status==="no_events"?"sync-status-success":run.status==="interrupted"||run.status==="failed"?"sync-status-interrupted":"";tr.append(td);}runsBody.append(tr);}
+    document.getElementById("partial-warning").hidden = !data.partial;
+    text(message, data.workerRunEvidence || "");
+    render();
+    } finally { loadInProgress = false; }
+  }
+  const cleanupLabels = {
+    asistencias:"Asistencias", visitas:"Visitas",
+    act06_operaciones:"Operaciones", act06_sheets_outbox:"Eventos de asistencia",
+    sheets_sync_control:"Controles de sincronización", sheets_sync_checkpoints:"Lecturas confirmadas",
+    sheets_visitas_outbox:"Eventos de visitas",
+    asistencias_abiertas_o_fecha_invalida:"Asistencias abiertas o con fecha inválida",
+    visitas_incompletas:"Visitas incompletas",
+    novedades_periodo_invalido:"Novedades con periodo inválido",
+    datos_anteriores_no_clasificados:"Consultas incompletas"
+  };
+  function renderAttendanceCleanupPreview(data) {
+    const candidate = data.candidateCounts || {}, protectedRows = data.protectedCounts || {}, blocked = data.blockedEvents || {};
+    const lines = [data.mode === "todo" ? "Periodo: todo el historial operativo" : `Periodo trimestral · corte antes del ${data.cutoffDate}`, "", "Se retirarían de Supabase:"];
+    for (const [key, value] of Object.entries(candidate)) lines.push(`• ${cleanupLabels[key] || key}: ${value}`);
+    lines.push("", `Cola asociada: pendientes ${blocked.pendientes ?? 0}; cancelados ${blocked.cancelados ?? 0}; errores ${blocked.fallidos ?? 0}; en proceso ${blocked.en_proceso ?? 0}; cuarentena ${blocked.en_cuarentena ?? 0}.`);
+    if (Object.values(protectedRows).some(value => Number(value) > 0)) {
+      lines.push("", "Registros conservados por integridad:");
+      for (const [key, value] of Object.entries(protectedRows)) if (Number(value) > 0) lines.push(`• ${cleanupLabels[key] || key}: ${value}`);
+    }
+    lines.push("", "Novedades y datos maestros quedan fuera de esta limpieza.", data.message || "");
+    attendanceCleanupPreviewState = data.eligible && !data.truncated && data.runId && data.cleanupScope === "asistencia" ? data : null;
+    attendanceCleanupResult.dataset.state = attendanceCleanupPreviewState ? "ready" : "blocked";
+    text(attendanceCleanupResult, lines.join("\n"));
+    document.getElementById("attendance-cleanup-execute").disabled = !attendanceCleanupPreviewState;
+  }
+  async function prepareAttendanceCleanup(button, mode="trimestral") {
+    button.disabled = true;
+    attendanceCleanupPreviewState = null;
+    document.getElementById("attendance-cleanup-execute").disabled = true;
+    text(attendanceCleanupResult, "Consultando asistencia y visitas antiguas. No se eliminará nada…");
+    try {
+      const response = await fetch("/api/planilla/attendance-cleanup-preview", {method:"POST",headers:{"X-CSRF-Token":csrf,"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({mode})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "No se pudo generar la vista previa.");
+      renderAttendanceCleanupPreview(data);
+    } catch (error) {
+      attendanceCleanupResult.dataset.state = "blocked";
+      text(attendanceCleanupResult, (error.message || "No se pudo consultar Supabase.") + " No se eliminó ningún dato.");
+    } finally { button.disabled = false; }
+  }
+  async function executeAttendanceCleanup(button) {
+    const preview = attendanceCleanupPreviewState;
+    if (!preview) return;
+    const scopeText = preview.mode === "todo"
+      ? "todo el historial de asistencias cerradas, visitas y eventos/controles asociados"
+      : `asistencias cerradas, visitas y eventos/controles anteriores al ${preview.cutoffDate}`;
+    const confirmed = window.confirm(`Se eliminarán de Supabase ${scopeText}. Las operaciones abiertas o que el Worker esté procesando se conservarán. Las novedades y los datos maestros no se modifican. Excel no se modifica. Confirma que Excel conserva el histórico completo.`);
+    if (!confirmed || window.prompt("Para confirmar, escribe DEPURAR ASISTENCIA") !== "DEPURAR ASISTENCIA") return;
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/planilla/attendance-cleanup-execute", {method:"POST",headers:{"X-CSRF-Token":csrf,"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({runId:preview.runId,snapshotHash:preview.snapshotHash,confirmation:"DEPURAR_ASISTENCIA",excelBackupConfirmed:true})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "No se completó la limpieza.");
+      const deleted = data.deleted || {};
+      attendanceCleanupResult.dataset.state = "ready";
+      text(attendanceCleanupResult, `${preview.mode === "todo" ? "Depuración total" : "Limpieza trimestral"} completada. Asistencias: ${deleted.asistencias||0}; visitas: ${deleted.visitas||0}; eventos/controles asociados: ${(deleted.eventosAsistencia||0)+(deleted.eventosVisita||0)+(deleted.controles||0)+(deleted.particiones||0)+(deleted.lecturas||0)+(deleted.conflictos||0)}. Novedades y datos maestros conservados; Excel intacto.`);
+      attendanceCleanupPreviewState = null;
+      document.getElementById("attendance-cleanup-execute").disabled = true;
+      await load();
+    } catch (error) {
+      attendanceCleanupResult.dataset.state = "blocked";
+      attendanceCleanupPreviewState = null;
+      document.getElementById("attendance-cleanup-execute").disabled = true;
+      text(attendanceCleanupResult, (error.message || "No se pudo ejecutar la limpieza.") + " La transacción no eliminó parcialmente ningún dato. Genera otra vista previa para continuar.");
+    } finally { button.disabled = false; }
+  }
+  function render() {
+    const worker = document.getElementById("filter-worker").value.trim().toLocaleLowerCase();
+    const day = document.getElementById("filter-date").value;
+    const filtered = events.filter(e => (!worker || (e.worker+" "+e.identification).toLocaleLowerCase().includes(worker)) && (!day || e.date === day));
+    const body = document.getElementById("events-body");
+    text(document.getElementById("events-total-count"), events.length);
+    body.replaceChildren();
+    if (!filtered.length) { const tr=document.createElement("tr"), td=document.createElement("td"); td.colSpan=5; td.textContent="No hay registros para estos filtros."; tr.append(td); body.append(tr); return; }
+    for (const event of filtered) {
+      const tr=document.createElement("tr");
+      const statusLabels = {sincronizado:"Confirmado en Excel",pendiente:"En cola automática",procesando:"Enviándose",reintentable:"Por comprobar",bloqueado:"Bloqueado",atencion:"Requiere atención",cuarentena:"En cuarentena",cancelado:"Cancelado"};
+      const statusLabel = event.confirmed ? "Confirmado en Excel" : statusLabels[event.status] || event.statusLabel || "Estado no disponible";
+      const values=[event.worker+(event.identification?" · "+event.identification:""),event.date,event.type,statusLabel,dateText(event.lastAttemptAt)];
+      for (let i=0;i<values.length;i++){const td=document.createElement("td");td.textContent=values[i];if(i===3)td.className="sync-state";tr.append(td);}
+      body.append(tr);
+    }
+  }
+  document.getElementById("attendance-cleanup-preview").addEventListener("click",function(){prepareAttendanceCleanup(this,"trimestral");});
+  document.getElementById("attendance-cleanup-all-preview").addEventListener("click",function(){prepareAttendanceCleanup(this,"todo");});
+  document.getElementById("attendance-cleanup-execute").addEventListener("click",function(){executeAttendanceCleanup(this);});
+  for(const id of ["filter-worker","filter-date"]) document.getElementById(id).addEventListener("input",render);
+  load().catch(e=>text(message,e.message || "No se pudo consultar Supabase."));
+  window.setInterval(() => load({silent:true}).catch(e=>text(message,e.message || "No se pudo consultar Supabase.")), 3000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") load().catch(e=>text(message,e.message || "No se pudo consultar Supabase.")); });
+  window.addEventListener("focus", () => load({silent:true}).catch(e=>text(message,e.message || "No se pudo consultar Supabase.")));
+})();
+</script>
+{% endblock %}

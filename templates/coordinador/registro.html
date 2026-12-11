@@ -30,9 +30,14 @@
         </div>
 
         <section id="flow-choice" class="flow-stack" aria-label="Tipo de registro">
-            <button class="flow-card" type="button" data-show="cot-flow">
-                <span class="flow-icon" aria-hidden="true">▦</span>
-                <span class="flow-copy"><strong>Registro de asistencia por COT</strong><small>Entrada y salida de trabajadores</small></span>
+            <button class="flow-card" type="button" data-attendance-action="entrada">
+                <span class="flow-icon" aria-hidden="true">↘</span>
+                <span class="flow-copy"><strong>ENTRADA</strong><small>Ingresa proyecto y COT una vez; luego escanea a los trabajadores.</small></span>
+                <span class="flow-arrow" aria-hidden="true">›</span>
+            </button>
+            <button class="flow-card" type="button" data-attendance-action="salida">
+                <span class="flow-icon flow-icon-soft" aria-hidden="true">↗</span>
+                <span class="flow-copy"><strong>SALIDA</strong><small>Escanea al trabajador; el proyecto y el COT salen de su entrada abierta.</small></span>
                 <span class="flow-arrow" aria-hidden="true">›</span>
             </button>
             <button class="flow-card" type="button" data-show="visit-flow">
@@ -57,7 +62,7 @@
         </section>
 
         <section id="scanner-flow" class="flow-panel" hidden>
-            <div class="context-banner"><span>PROYECTO ACTIVO</span><strong id="project-context"></strong></div>
+            <div class="context-banner"><span id="project-context-label">PROYECTO ACTIVO</span><strong id="project-context"></strong></div>
             <div class="panel-heading"><p class="eyebrow">Asistencia</p><h2 id="scanner-title">Escanea el QR del trabajador</h2><p id="scanner-description" class="muted">El servidor comprobará que el QR corresponda a una persona activa.</p></div>
             <div class="scanner-card">
                 <video id="camera-preview" class="camera-preview" playsinline muted hidden aria-label="Vista de la cámara para escanear el QR"></video>
@@ -76,10 +81,11 @@
                 <h3 id="worker-name"></h3>
                 <p id="worker-detail" class="muted"></p>
                 <p id="open-attendance-detail" class="open-attendance-detail" hidden></p>
+                <label id="open-attendance-select-label" for="open-attendance-select" hidden>Selecciona la entrada que vas a cerrar</label>
+                <select id="open-attendance-select" hidden></select>
                 <label class="attendance-note-label" for="attendance-observations">Observaciones de este tramo (opcional)</label>
                 <textarea id="attendance-observations" maxlength="1000" rows="3" placeholder="Detalle relevante para esta entrada o salida"></textarea>
                 <button id="confirm-attendance" class="button button-primary button-block" type="button"></button>
-                <button id="continue-offline" class="button button-secondary button-block" type="button" hidden>Continuar sin conexión</button>
                 <p id="attendance-result" class="status-text" role="status" aria-live="polite"></p>
                 <button id="scan-next" class="button button-secondary button-block" type="button" hidden>Escanear otro trabajador</button>
             </div>
@@ -126,12 +132,11 @@
         </section>
 
         <section id="offline-flow" class="flow-panel offline-flow" hidden>
-            <div class="panel-heading"><p class="eyebrow">Herramientas de campo</p><h2>Directorio y operaciones pendientes</h2><p class="muted">Consulta y sincroniza datos guardados en este dispositivo.</p></div>
+            <div class="panel-heading"><p class="eyebrow">Herramientas de campo</p><h2>Directorio y operaciones pendientes</h2><p class="muted">El envío se reintenta automáticamente al recuperar conexión.</p></div>
             <section class="offline-tools" aria-label="Estado de conectividad y sincronización">
                 <div><strong id="connection-status">Comprobando conexión…</strong><p id="directory-status" class="muted">Directorio de campo no descargado.</p></div>
                 <div class="offline-actions">
                     <button id="refresh-directory" class="button button-secondary" type="button">Actualizar operarios</button>
-                    <button id="sync-pending" class="button button-primary" type="button">Sincronizar pendientes</button>
                 </div>
                 <p id="queue-status" class="status-text" role="status" aria-live="polite">Pendientes: <span id="pending-count">0</span></p>
                 <ul id="pending-operations" class="pending-list" aria-live="polite"></ul>

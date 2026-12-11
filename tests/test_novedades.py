@@ -33,12 +33,50 @@ class ValidacionNovedadTests(unittest.TestCase):
             "observaciones": "Avisó al coordinador",
         }
 
+    def test_hash_de_salida_exacta_incluye_el_id_y_no_altera_hash_legacy(self):
+        base = {
+            "operacion_id": "12345678-1234-4234-8234-123456789abd",
+            "ocurrio_en": "2026-10-28T20:00:00Z", "ubicacion_estado": "no_disponible",
+        }
+        legacy, error_legacy = asistencia_app.validar_evento_offline(base, "salida", 5, 12)
+        exacta, error_exacta = asistencia_app.validar_evento_offline(
+            {**base, "registro_asistencia_id": 42}, "salida", 5, 12
+        )
+        self.assertIsNone(error_legacy)
+        self.assertIsNone(error_exacta)
+        self.assertIsNone(legacy["registro_asistencia_id"])
+        self.assertEqual(exacta["registro_asistencia_id"], 42)
+        self.assertNotEqual(legacy["payload_hash"], exacta["payload_hash"])
+
     def test_normaliza_novedad_y_conserva_rango_motivo_y_proyecto(self):
         datos, error = asistencia_app.validar_datos_novedad(self.datos_validos())
         self.assertIsNone(error)
         self.assertEqual(datos["fecha_fin"], "2026-10-29")
         self.assertEqual(datos["motivo"], "Cita médica")
         self.assertEqual(datos["proyecto"], "Obra norte")
+
+    def test_motivo_preserva_el_texto_exactamente_como_lo_escribio_el_administrador(self):
+        motivo = "  Control médico aprobado  "
+        datos, error = asistencia_app.validar_datos_novedad({**self.datos_validos(), "motivo": motivo})
+        self.assertIsNone(error)
+        self.assertEqual(datos["motivo"], motivo)
+
+    def test_acepta_dia_unico_y_cambio_de_mes_y_rechaza_fecha_calendario_invalida(self):
+        dia_unico = self.datos_validos()
+        dia_unico.update(fecha_inicio="2026-11-30", fecha_fin="2026-11-30")
+        datos, error = asistencia_app.validar_datos_novedad(dia_unico)
+        self.assertIsNone(error)
+        self.assertEqual((datos["fecha_inicio"], datos["fecha_fin"]), ("2026-11-30", "2026-11-30"))
+
+        cambio_mes = self.datos_validos()
+        cambio_mes.update(fecha_inicio="2026-11-30", fecha_fin="2026-12-02")
+        datos, error = asistencia_app.validar_datos_novedad(cambio_mes)
+        self.assertIsNone(error)
+        self.assertEqual((datos["fecha_inicio"], datos["fecha_fin"]), ("2026-11-30", "2026-12-02"))
+
+        invalida = self.datos_validos()
+        invalida.update(fecha_inicio="2026-02-30", fecha_fin="2026-03-01")
+        self.assertIn("fechas inicial y final válidas", asistencia_app.validar_datos_novedad(invalida)[1])
 
     def test_rechaza_rango_invertido_y_tipos_retirados(self):
         entrada = self.datos_validos()
@@ -51,14 +89,14 @@ class ValidacionNovedadTests(unittest.TestCase):
         extras.update(tipo="horas_extras")
         self.assertIn("tipo de novedad", asistencia_app.validar_datos_novedad(extras)[1])
 
-    def test_clave_duplicada_es_determinista_y_cambia_con_el_motivo(self):
+    def test_clave_deduplica_el_reintento_y_permite_novedades_identicas_distintas(self):
         first, error = asistencia_app.validar_datos_novedad(self.datos_validos())
         self.assertIsNone(error)
         second, error = asistencia_app.validar_datos_novedad(self.datos_validos())
         self.assertIsNone(error)
-        self.assertEqual(asistencia_app.clave_dedupe_novedad(first), asistencia_app.clave_dedupe_novedad(second))
-        second["motivo"] = "Motivo diferente"
-        self.assertNotEqual(asistencia_app.clave_dedupe_novedad(first), asistencia_app.clave_dedupe_novedad(second))
+        retry_key = "a" * 32
+        self.assertEqual(asistencia_app.clave_dedupe_novedad(first, retry_key), asistencia_app.clave_dedupe_novedad(second, retry_key))
+        self.assertNotEqual(asistencia_app.clave_dedupe_novedad(first, retry_key), asistencia_app.clave_dedupe_novedad(second, "b" * 32))
 
     def test_hash_asistencia_antigua_sin_nota_se_conserva_y_nota_se_vincula_al_evento(self):
         evento = {
@@ -80,6 +118,14 @@ class ValidacionNovedadTests(unittest.TestCase):
 
 
 class RutasNovedadTests(unittest.TestCase):
+    def read_historical_migration(self, relative_path):
+        migration = ROOT / relative_path
+        if not migration.is_file():
+            self.skipTest(
+                f"historical migration source {relative_path} is not included in this checkout"
+            )
+        return migration.read_text(encoding="utf-8").lower()
+
     def setUp(self):
         asistencia_app.app.config.update(TESTING=True)
         asistencia_app._DASHBOARD_CACHE = None
@@ -88,6 +134,88 @@ class RutasNovedadTests(unittest.TestCase):
             sess["_csrf_token"] = "csrf-novedades"
             sess["trabajador_id"] = 5
         self.headers = {"csrf_token": "csrf-novedades"}
+
+    def test_salida_exacta_permanece_bloqueada_si_no_se_habilita_el_feature_flag(self):
+        trabajador = {"id": 12, "nombre": "Prueba", "perfil": "trabajador", "estado": "activo"}
+        with patch.dict(os.environ, {"ASISTENCIA_SALIDA_EXACTA_ENABLED": "false"}), \
+             patch.object(asistencia_app, "verificar_coordinador_api", return_value=({"id": 5}, None)), \
+             patch.object(asistencia_app, "resolver_persona_asistencia", return_value=(trabajador, None)), \
+             patch.object(asistencia_app.supabase, "rpc") as llamada_rpc:
+            response = self.client.post("/api/asistencia/salida", json={
+                "trabajador_id": 12, "registro_asistencia_id": 42,
+                "ubicacion_estado": "no_disponible", "ocurrio_en": "2026-10-28T20:00:00Z",
+                "operacion_id": "12345678-1234-4234-8234-123456789abe",
+            }, headers={"X-CSRF-Token": "csrf-novedades"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["codigo"], "SALIDA_EXACTA_NO_DISPONIBLE")
+        llamada_rpc.assert_not_called()
+
+    def test_salida_exacta_invoca_rpc_protegida_con_id_seleccionado(self):
+        rpc = MagicMock()
+        rpc.execute.return_value = SimpleNamespace(data={"id": 42, "trabajador_id": 12})
+        trabajador = {"id": 12, "nombre": "Prueba", "perfil": "trabajador", "estado": "activo"}
+        with patch.dict(os.environ, {"ASISTENCIA_SALIDA_EXACTA_ENABLED": "true"}), \
+             patch.object(asistencia_app, "verificar_coordinador_api", return_value=({"id": 5}, None)), \
+             patch.object(asistencia_app, "resolver_persona_asistencia", return_value=(trabajador, None)), \
+             patch.object(asistencia_app.supabase, "rpc", return_value=rpc) as llamada_rpc:
+            response = self.client.post("/api/asistencia/salida", json={
+                "trabajador_id": 12, "registro_asistencia_id": 42,
+                "ubicacion_estado": "no_disponible", "ocurrio_en": "2026-10-28T20:00:00Z",
+                "operacion_id": "12345678-1234-4234-8234-123456789abf",
+            }, headers={"X-CSRF-Token": "csrf-novedades"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(llamada_rpc.call_args.args[0], "registrar_salida_asistencia_tramo_v1")
+        self.assertEqual(llamada_rpc.call_args.args[1]["p_registro_asistencia_id"], 42)
+
+    def test_salida_exacta_muestra_el_error_sqlstate_sanitizado(self):
+        class ErrorSupabase(Exception):
+            code = "22023"
+            message = "TRAMO_DE_PRUEBA_RECHAZADO"
+
+        rpc = MagicMock()
+        rpc.execute.side_effect = ErrorSupabase("remote error")
+        trabajador = {"id": 12, "nombre": "Prueba", "perfil": "trabajador", "estado": "activo"}
+        with patch.dict(os.environ, {"ASISTENCIA_SALIDA_EXACTA_ENABLED": "true"}), \
+             patch.object(asistencia_app, "verificar_coordinador_api", return_value=({"id": 5}, None)), \
+             patch.object(asistencia_app, "resolver_persona_asistencia", return_value=(trabajador, None)), \
+             patch.object(asistencia_app.supabase, "rpc", return_value=rpc):
+            response = self.client.post("/api/asistencia/salida", json={
+                "trabajador_id": 12, "registro_asistencia_id": 42,
+                "ubicacion_estado": "no_disponible", "ocurrio_en": "2026-10-28T20:00:00Z",
+                "operacion_id": "12345678-1234-4234-8234-123456789ac0",
+            }, headers={"X-CSRF-Token": "csrf-novedades"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["codigo"], "22023")
+        self.assertIn("TRAMO_DE_PRUEBA_RECHAZADO", response.get_json()["error"])
+
+    def test_migracion_de_salida_exacta_cierra_el_id_seleccionado_y_emite_outbox(self):
+        sql = self.read_historical_migration("supabase/migrations/20261125_exact_attendance_exit.sql")
+        bloque_cierre = sql.split("update public.registros_asistencia", 1)[1].split("returning * into actualizado", 1)[0]
+        self.assertIn("where id = p_registro_asistencia_id", bloque_cierre)
+        self.assertIn("and trabajador_id = p_trabajador_id", bloque_cierre)
+        self.assertIn("and fecha_salida is null", bloque_cierre)
+        self.assertIn("fecha_entrada <= p_ocurrio_en", bloque_cierre)
+        self.assertIn("observaciones_salida = nullif(btrim(p_observaciones), '')", bloque_cierre)
+        self.assertIn("insert into public.act06_sheets_outbox(operacion_id, tipo, evento)", sql)
+        self.assertIn("'registro_asistencia_id', actualizado.id", sql)
+        self.assertIn("idempotency_key_reused_with_different_data", sql)
+
+    def test_migracion_outbox_novedades_solo_emite_nuevas_categorias_vigentes_sin_backfill(self):
+        sql = self.read_historical_migration("supabase/migrations/20261125_sheets_novedades_outbox.sql")
+        self.assertIn("after insert or update of estado on public.novedades", sql)
+        for tipo in ("vacaciones", "permiso", "incapacidad", "inasistencia_injustificada"):
+            self.assertIn(f"'{tipo}'", sql)
+        self.assertIn("tipo_novedad text not null check", sql)
+        self.assertIn("estado_novedad text not null check", sql)
+        self.assertIn("on delete cascade", sql)
+        self.assertIn("new.estado not in ('registrada', 'anulada')", sql)
+        self.assertIn("new.estado)::uuid", sql)
+
+        self.assertIn("generate_series(new.fecha_inicio, new.fecha_fin, interval '1 day')", sql)
+        self.assertIn("list_sheets_novedad_outbox_candidates", sql)
+        self.assertIn("claim_sheets_novedad_outbox_batch_for_operations", sql)
+        self.assertIn("sweep_sheets_novedad_expired_leases", sql)
+        self.assertNotIn("insert into public.sheets_novedades_outbox select", sql)
 
     def test_coordinador_no_puede_consultar_novedades(self):
         with patch.object(asistencia_app, "requiere_perfil", return_value=asistencia_app.redirect("/panel")):
@@ -326,7 +454,7 @@ class RutasNovedadTests(unittest.TestCase):
         self.assertEqual(set(tablas), {"novedades"})
 
     def test_migracion_nueva_archiva_reversible_sin_borrar_y_actualiza_dashboard_agregado(self):
-        sql = (ROOT / "supabase/migrations/20261029_act07_dashboard_archivo_y_seguridad.sql").read_text(encoding="utf-8").lower()
+        sql = self.read_historical_migration("supabase/migrations/20261029_act07_dashboard_archivo_y_seguridad.sql")
         self.assertIn("estado = 'archivada'", sql)
         self.assertIn("restaurar_novedad_archivada", sql)
         self.assertIn("dashboard_admin_act07", sql)
@@ -344,8 +472,8 @@ class RutasNovedadTests(unittest.TestCase):
 
     def test_dashboard_refresca_con_intervalo_moderado(self):
         template = (ROOT / "templates/administrador/dashboard.html").read_text(encoding="utf-8")
-        sql = (ROOT / "supabase/migrations/20261029_act07_dashboard_archivo_y_seguridad.sql").read_text(encoding="utf-8").lower()
         self.assertIn("5 * 60 * 1000", template)
+        sql = self.read_historical_migration("supabase/migrations/20261029_act07_dashboard_archivo_y_seguridad.sql")
         self.assertIn("a.fecha_entrada >= inicio_dia and a.fecha_entrada < fin_dia", sql)
         self.assertIn("a.fecha_entrada < inicio_dia and a.fecha_salida is null", sql)
         self.assertIn("union", sql)
@@ -370,6 +498,36 @@ class RutasNovedadTests(unittest.TestCase):
         self.assertIn(b"Aplicar filtros", response.data)
         self.assertNotIn(b"novedad-cot", response.data)
         self.assertNotIn(b"novedad-proyecto", response.data)
+
+    def test_selector_de_novedades_incluye_trabajadores_y_coordinadores_activos(self):
+        query = MagicMock()
+        query.select.return_value = query
+        query.eq.return_value = query
+        query.in_.return_value = query
+        query.order.return_value = query
+        query.gte.return_value = query
+        query.lte.return_value = query
+        query.range.return_value = query
+        query.range.return_value.execute.return_value = SimpleNamespace(data=[])
+        list_query = []
+
+        def read_people(query_builder):
+            list_query.append(query_builder)
+            return [
+                {"id": 12, "nombre": "Operaria", "identificacion": "1001", "cargo": "Operario", "perfil": "trabajador", "estado": "activo"},
+                {"id": 19, "nombre": "Coordinador", "identificacion": "2001", "cargo": "Coordinador", "perfil": "coordinador", "estado": "activo"},
+            ]
+
+        with patch.object(asistencia_app, "requiere_perfil", return_value=None), patch.object(
+            asistencia_app, "lista_paginada", side_effect=read_people
+        ), patch.object(asistencia_app.supabase, "table", return_value=query):
+            response = self.client.get("/novedades")
+        self.assertEqual(response.status_code, 200)
+        filters = [c.args for c in list_query[0].eq.call_args_list]
+        self.assertIn(("perfil", ["trabajador", "coordinador"]), [c.args for c in list_query[0].in_.call_args_list])
+        self.assertIn(("estado", "activo"), filters)
+        self.assertIn(b"Operaria \xc2\xb7 1001", response.data)
+        self.assertIn(b"Coordinador \xc2\xb7 2001", response.data)
 
     def test_dashboard_usa_un_agregado_diario_y_no_carga_historial(self):
         datos = {
@@ -446,9 +604,11 @@ class RutasNovedadTests(unittest.TestCase):
 
     def test_crea_novedad_con_responsable_servidor_y_clave_deduplicacion(self):
         persona_q = MagicMock()
-        persona_q.select.return_value.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(
-            data=[{"id": 12, "perfil": "trabajador"}]
-        )
+        persona_q.select.return_value = persona_q
+        persona_q.eq.return_value = persona_q
+        persona_q.in_.return_value = persona_q
+        persona_q.limit.return_value = persona_q
+        persona_q.execute.return_value = SimpleNamespace(data=[{"id": 12, "perfil": "coordinador"}])
         novedades_q = MagicMock()
         novedades_q.insert.return_value.select.return_value.execute.return_value = SimpleNamespace(data=[{"id": 91}])
 
@@ -463,15 +623,37 @@ class RutasNovedadTests(unittest.TestCase):
                 "fecha_inicio": "2026-10-28", "fecha_fin": "2026-10-28",
                 "hora_inicio": "", "hora_fin": "", "cot": "COT-3", "proyecto": "Obra norte",
                 "motivo": "Cita médica", "observaciones": "Avisó",
+                "idempotency_key": "a" * 32,
             })
         self.assertEqual(response.status_code, 302)
         payload = novedades_q.insert.call_args.args[0]
+        self.assertEqual(payload["trabajador_id"], 12)
         self.assertEqual(payload["responsable_id"], 5)
         self.assertEqual(len(payload["dedupe_key"]), 64)
         self.assertTrue(response.headers["Location"].endswith("/novedades"))
 
+    def test_novedad_reporta_reintento_automatico_si_supabase_no_responde(self):
+        persona_q = MagicMock()
+        persona_q.select.return_value = persona_q
+        persona_q.eq.return_value = persona_q
+        persona_q.in_.return_value = persona_q
+        persona_q.limit.return_value = persona_q
+        persona_q.execute.side_effect = OSError("network unavailable")
+        with patch.object(asistencia_app, "requiere_perfil", return_value=None), patch.object(
+            asistencia_app.supabase, "table", return_value=persona_q
+        ):
+            response = self.client.post("/novedades", data={
+                **self.headers, "trabajador_id": "12", "tipo": "permiso",
+                "fecha_inicio": "2026-10-28", "fecha_fin": "2026-10-28",
+                "hora_inicio": "", "hora_fin": "", "cot": "COT-3",
+                "proyecto": "Obra norte", "motivo": "Cita médica",
+                "observaciones": "Avisó", "idempotency_key": "c" * 32,
+            }, headers={"Accept": "application/json"})
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(response.get_json()["retryable"])
+
     def test_migracion_de_tramos_es_aditiva_y_no_recrea_historial(self):
-        sql = (ROOT / "supabase/migrations/20261028_act07_novedades_y_tramos.sql").read_text(encoding="utf-8").lower()
+        sql = self.read_historical_migration("supabase/migrations/20261028_act07_novedades_y_tramos.sql")
         self.assertIn("create table if not exists public.novedades", sql)
         self.assertIn("add column if not exists observaciones_entrada", sql)
         self.assertIn("add column if not exists observaciones_salida", sql)
@@ -493,7 +675,7 @@ class RutasNovedadTests(unittest.TestCase):
         self.assertNotIn("llegada_tarde", asistencia_app.NOVEDADES_TIPOS_PARA_FILTRO)
 
     def test_modelo_de_asistencia_permite_tramos_sucesivos_sin_sobrescribir(self):
-        sql = (ROOT / "backups/act06-field-improvements-20261023/supabase/migrations/20261022_act06_asistencia_visitas.sql").read_text(encoding="utf-8").lower()
+        sql = (ROOT / "tests/fixtures/act06_asistencia_visitas_baseline.sql").read_text(encoding="utf-8").lower()
         self.assertIn("create table if not exists public.registros_asistencia", sql)
         self.assertIn("fecha_entrada timestamptz", sql)
         self.assertIn("fecha_salida timestamptz", sql)

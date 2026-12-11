@@ -9,6 +9,14 @@ from unittest.mock import MagicMock, patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _empty_visits_table():
+    query = MagicMock()
+    for method in ("select", "eq", "is_", "order", "limit"):
+        getattr(query, method).return_value = query
+    query.execute.return_value = SimpleNamespace(data=[])
+    return query
 os.environ["SUPABASE_URL"] = "http://127.0.0.1:54321"
 os.environ["SUPABASE_KEY"] = "test-anon-key"
 os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "test-service-role-key"
@@ -23,10 +31,7 @@ except ImportError:
 
 import app as asistencia_app  # noqa: E402
 
-ATTENDANCE_BASE_MIGRATION = PROJECT_ROOT / "supabase/migrations/20261022_act06_asistencia_visitas.sql"
-if not ATTENDANCE_BASE_MIGRATION.exists():
-    # The checked-in migration source was kept in the dated backup only.
-    ATTENDANCE_BASE_MIGRATION = PROJECT_ROOT / "backups/act06-field-improvements-20261023/supabase/migrations/20261022_act06_asistencia_visitas.sql"
+ATTENDANCE_BASE_MIGRATION = PROJECT_ROOT / "tests/fixtures/act06_asistencia_visitas_baseline.sql"
 
 
 class ProteccionCsrfTests(unittest.TestCase):
@@ -106,7 +111,7 @@ class AttendanceRulesTests(unittest.TestCase):
         for root in public_roots:
             for path in root.rglob("*"):
                 if path.is_file():
-                    self.assertNotIn("SUPABASE_SERVICE_ROLE_KEY", path.read_text(encoding="utf-8"))
+                    self.assertNotIn(b"SUPABASE_SERVICE_ROLE_KEY", path.read_bytes())
 
     def test_migracion_define_turno_unico_y_rechazo_idempotente(self):
         sql = ATTENDANCE_BASE_MIGRATION.read_text(encoding="utf-8")
@@ -185,6 +190,12 @@ class AttendanceRoutesTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
+        timing = response.headers.get("Server-Timing", "")
+        self.assertIn("autorizacion;dur=", timing)
+        self.assertIn("consulta_trabajador;dur=", timing)
+        self.assertIn("validacion;dur=", timing)
+        self.assertIn("rpc_supabase;dur=", timing)
+        self.assertIn("flask_total;dur=", timing)
         llamada_rpc.assert_called_once_with(
             "registrar_entrada_asistencia_offline",
             {
@@ -229,6 +240,8 @@ class AttendanceRoutesTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["codigo"], "23505")
+        self.assertIn("No la reenvíes con otra operación", response.get_json()["error"])
 
 
 class CicloQrTests(unittest.TestCase):
@@ -460,16 +473,68 @@ class CicloQrTests(unittest.TestCase):
         self.assertEqual(llamada_rpc.call_args.args[1]["p_trabajador_id"], 7)
         self.assertEqual(llamada_rpc.call_args.args[1]["p_coordinador_id"], 7)
 
-    def test_coordinador_no_puede_registrar_asistencia_con_qr_de_otro_coordinador(self):
+    def test_coordinador_puede_registrar_asistencia_con_qr_de_otro_coordinador(self):
         otro = {"id": 8, "nombre": "Otro", "cargo": "Coordinador", "perfil": "coordinador", "estado": "activo", "qr": "QR-OTRO"}
         auth = patch.object(asistencia_app, "verificar_coordinador_api", return_value=(self.coordinador, None))
         qr = patch.object(asistencia_app, "persona_por_qr", return_value=(otro, None))
-        with auth, qr, patch.object(asistencia_app.supabase, "rpc") as llamada_rpc:
+        rpc = MagicMock()
+        rpc.execute.return_value = SimpleNamespace(data={"id": 88, "trabajador_id": 8})
+        with auth, qr, patch.object(asistencia_app.supabase, "rpc", return_value=rpc) as llamada_rpc:
             response = self.client.post("/api/asistencia/entrada", json={
                 "qr": "QR-OTRO", "cot": "COT-X", "proyecto": "Proyecto X",
+                "operacion_id": "12345678-1234-4234-8234-123456789abc",
+                "ocurrio_en": "2026-10-22T12:00:00Z", "ubicacion_estado": "no_disponible",
             }, headers=self.headers)
-        self.assertEqual(response.status_code, 403)
-        llamada_rpc.assert_not_called()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(llamada_rpc.call_args.args[1]["p_trabajador_id"], 8)
+        self.assertEqual(llamada_rpc.call_args.args[1]["p_coordinador_id"], self.coordinador["id"])
+
+    def test_ciclo_comprobable_entrada_y_salida_de_otro_coordinador_por_identificador(self):
+        participante = {"id": 8, "nombre": "Coordinador de prueba", "cargo": "Coordinador", "perfil": "coordinador", "estado": "activo"}
+        registro = {"id": 8801, "trabajador_id": 8, "fecha_entrada": None, "fecha_salida": None}
+        query = MagicMock()
+        query.select.return_value.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[participante])
+        llamadas = []
+
+        class ResultadoRpc:
+            def __init__(self, accion, argumentos):
+                self.accion, self.argumentos = accion, argumentos
+            def execute(self):
+                llamadas.append((self.accion, self.argumentos.copy()))
+                if self.accion.startswith("registrar_entrada"):
+                    registro["fecha_entrada"] = self.argumentos["p_ocurrio_en"]
+                else:
+                    registro["fecha_salida"] = self.argumentos["p_ocurrio_en"]
+                return SimpleNamespace(data=registro.copy())
+
+        def rpc(accion, argumentos):
+            return ResultadoRpc(accion, argumentos)
+
+        with (
+            patch.object(asistencia_app, "verificar_coordinador_api", return_value=(self.coordinador, None)),
+            patch.object(asistencia_app.supabase, "table", return_value=query),
+            patch.object(asistencia_app.supabase, "rpc", side_effect=rpc),
+        ):
+            entrada = self.client.post("/api/asistencia/entrada", json={
+                "trabajador_id": 8, "cot": "COT-PRUEBA", "proyecto": "Proyecto de prueba",
+                "operacion_id": "22345678-1234-4234-8234-123456789abc",
+                "ocurrio_en": "2026-11-30T12:00:00Z", "ubicacion_estado": "no_disponible",
+            }, headers=self.headers)
+            salida = self.client.post("/api/asistencia/salida", json={
+                "trabajador_id": 8,
+                "operacion_id": "32345678-1234-4234-8234-123456789abc",
+                "ocurrio_en": "2026-11-30T20:00:00Z", "ubicacion_estado": "no_disponible",
+            }, headers=self.headers)
+
+        self.assertEqual(entrada.status_code, 201)
+        self.assertEqual(salida.status_code, 200)
+        self.assertEqual([c[0] for c in llamadas], ["registrar_entrada_asistencia_offline", "registrar_salida_asistencia_offline"])
+        self.assertEqual([c[1]["p_trabajador_id"] for c in llamadas], [8, 8])
+        self.assertEqual([c[1]["p_coordinador_id"] for c in llamadas], [7, 7])
+        self.assertEqual(entrada.get_json()["registro"]["id"], salida.get_json()["registro"]["id"])
+        self.assertEqual(registro["trabajador_id"], 8)
+        self.assertEqual(registro["fecha_entrada"], "2026-11-30T12:00:00+00:00")
+        self.assertEqual(registro["fecha_salida"], "2026-11-30T20:00:00+00:00")
 
     def test_visita_exige_qr_de_coordinador_de_la_sesion(self):
         auth = patch.object(asistencia_app, "verificar_coordinador_api", return_value=(self.coordinador, None))
@@ -497,7 +562,9 @@ class CicloQrTests(unittest.TestCase):
             asistencia_app, "persona_por_qr", return_value=(coordinador_qr, None)
         ), patch.object(
             asistencia_app.supabase, "rpc"
-        ) as llamada_rpc:
+        ) as llamada_rpc, patch.object(
+            asistencia_app.supabase, "table", return_value=_empty_visits_table()
+        ):
             response = self.client.post(
                 "/api/visitas-tecnicas",
                 json={
@@ -528,7 +595,7 @@ class CicloQrTests(unittest.TestCase):
         auth = patch.object(asistencia_app, "verificar_coordinador_api", return_value=(self.coordinador, None))
         with auth, patch.object(asistencia_app, "persona_por_qr", return_value=(coordinador_qr, None)), patch.object(
             asistencia_app.supabase, "rpc", return_value=rpc
-        ):
+        ), patch.object(asistencia_app.supabase, "table", return_value=_empty_visits_table()):
             response = self.client.post(
                 "/api/visitas-tecnicas",
                 json={
@@ -555,7 +622,9 @@ class CicloQrTests(unittest.TestCase):
         rpc.execute.return_value = SimpleNamespace(data={"id": 9, "registrado_en": "2026-10-22T12:00:00Z"})
         with auth, patch.object(asistencia_app, "persona_por_qr", return_value=(coordinador_qr, None)), patch.object(
             asistencia_app.supabase, "rpc", return_value=rpc
-        ) as llamada_rpc:
+        ) as llamada_rpc, patch.object(
+            asistencia_app.supabase, "table", return_value=_empty_visits_table()
+        ):
             response = self.client.post("/api/visitas-tecnicas", json={
                 "qr": "QR-COORD", "latitud": 4.7, "longitud": -74.1,
                 "proyecto": "Lugar de prueba", "trabajador_id": None,
@@ -616,7 +685,9 @@ class CicloQrTests(unittest.TestCase):
             user_session["visita_coordinador_verificado_id"] = 7
         with auth, patch.object(asistencia_app, "persona_por_id_asistencia", return_value=(operario, None)), patch.object(
             asistencia_app.supabase, "rpc", return_value=rpc
-        ) as llamada_rpc:
+        ) as llamada_rpc, patch.object(
+            asistencia_app.supabase, "table", return_value=_empty_visits_table()
+        ):
             response = self.client.post("/api/visitas-tecnicas", json={
                 "coordinador_id": 7, "trabajador_id": 15, "proyecto": "Obra Central",
                 "ubicacion_estado": "no_disponible", "ocurrio_en": "2026-10-23T12:00:00Z",
@@ -646,6 +717,8 @@ class CicloQrTests(unittest.TestCase):
         rpc.execute.side_effect = rpc_error
         with auth, patch.object(asistencia_app, "persona_por_qr", return_value=(coordinador_qr, None)), patch.object(
             asistencia_app.supabase, "rpc", return_value=rpc
+        ), patch.object(
+            asistencia_app.supabase, "table", return_value=_empty_visits_table()
         ), self.assertLogs("app", level="WARNING") as captured:
             response = self.client.post("/api/visitas-tecnicas", json={
                 "qr": "QR-COORD", "coordinador_id": 7, "proyecto": "Lugar de prueba",

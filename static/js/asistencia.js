@@ -38,10 +38,11 @@
 
     const requiredIds = [
         "flow-choice", "cot-flow", "scanner-flow", "visit-flow", "offline-flow", "camera-preview",
-        "cot-form", "cot", "proyecto", "project-context", "worker-card",
+        "cot-form", "cot", "proyecto", "project-context", "project-context-label", "worker-card",
         "manual-id-form", "manual-id", "identification-status", "camera-status", "scanner-title",
         "scanner-description", "camera-placeholder", "start-camera", "worker-name", "worker-detail",
-        "open-attendance-detail", "confirm-attendance", "continue-offline", "attendance-result", "scan-next",
+        "open-attendance-detail", "open-attendance-select-label", "open-attendance-select",
+        "confirm-attendance", "attendance-result", "scan-next",
         "attendance-observations",
         "visit-coordinator-confirmation", "register-visit", "identify-visit-coordinator", "visit-status",
         "visit-project-form", "visit-project", "visit-identification-stage", "visit-project-context",
@@ -69,6 +70,9 @@
     let selectedQr = "";
     let selectedWorkerId = null;
     let selectedAction = "";
+    let selectedAttendanceRecordId = null;
+    let visibleOpenAttendance = [];
+    let requestedAction = "";
     let selectedOffline = false;
     let pendingAttendanceOperationId = null;
     let contextCot = "";
@@ -80,7 +84,6 @@
     let visitWorkerId = null;
     let visitWorkerName = "";
     let visitOfflineChoice = false;
-    let pendingVisitOperation = null;
     let lastVisitOperationId = null;
     let retryAttempt = 0;
     let retryTimer = null;
@@ -191,7 +194,14 @@
         try {
             const response = await fetchFromServer("/api/asistencia/directorio-offline", { credentials: "same-origin", headers: { Accept: "application/json" } });
             const result = await response.json();
-            if (!response.ok) throw Object.assign(new Error(result.error || "No se pudo actualizar el directorio."), { status: response.status });
+            if (!response.ok) {
+                const context = [result.etapa, result.codigo].filter(Boolean).join(" · ");
+                const detail = result.error || "No se pudo actualizar el directorio.";
+                throw Object.assign(new Error(detail + (context ? " (" + context + ")" : "")), {
+                    status: response.status,
+                    code: result.codigo || null,
+                });
+            }
             await metaPut({ key: "directory", value: result });
             fieldDirectory = result;
             renderDirectoryStatus();
@@ -214,12 +224,13 @@
     }
 
     function derivedOpenShift(worker) {
-        let open = worker.registro_abierto || null;
+        let open = Array.isArray(worker.registros_abiertos) ? [...worker.registros_abiertos]
+            : (worker.registro_abierto_ambiguo ? [{ ambigua: true }] : (worker.registro_abierto ? [worker.registro_abierto] : []));
         const operations = fieldDirectory?.localOperations || [];
         for (const item of operations) {
             if (Number(item.trabajador_id) !== Number(worker.id) || item.estado === "confirmada") continue;
-            if (item.tipo === "entrada") open = { fecha_entrada: item.ocurrio_en, cot: item.cot, proyecto: item.proyecto, local: true };
-            if (item.tipo === "salida") open = null;
+            if (item.tipo === "entrada") open.push({ fecha_entrada: item.ocurrio_en, cot: item.cot, proyecto: item.proyecto, local: true });
+            if (item.tipo === "salida") open = open.filter((entry) => Number(entry.id) !== Number(item.payload?.registro_asistencia_id));
         }
         return open;
     }
@@ -238,7 +249,7 @@
             const li = document.createElement("li");
             const worker = fieldDirectory?.trabajadores?.find((row) => Number(row.id) === Number(item.trabajador_id));
             const person = item.tipo === "visita" ? "Visita técnica" : (worker?.nombre || `Operario #${item.trabajador_id}`);
-            const labels = { pendiente: "Pendiente de validación", sincronizando: "Sincronizando", necesita_revision: "Pendiente · servidor requiere revisión", confirmada: "Confirmada en Supabase" };
+            const labels = { pendiente: "Pendiente de validación", sincronizando: "Resultado pendiente · verificar en el servidor", necesita_revision: "Pendiente · servidor requiere revisión", confirmada: item.excel_sync_status === "verified" ? "Supabase y Excel verificados" : (item.tipo === "visita" ? "Confirmada en Supabase · Excel por Cron" : "Confirmada en Supabase · Excel pendiente") };
             li.className = item.estado === "necesita_revision" ? "queue-conflict" : (item.estado === "confirmada" ? "queue-confirmed" : "");
             setText(li, `${person} · ${item.tipo} · ${formatDate(item.ocurrio_en)} · ${labels[item.estado] || "Pendiente"}${item.mensaje ? ` · ${item.mensaje}` : ""}`);
             list.appendChild(li);
@@ -251,12 +262,13 @@
         const item = (await queueAll()).find((row) => row.operacion_id === pendingAttendanceOperationId);
         if (!item) return;
         if (item.estado === "confirmada") {
-            setStatus("attendance-result", `${item.tipo === "entrada" ? "Entrada" : "Salida"} confirmada en Supabase.`, "success");
-            $("continue-offline").hidden = true;
+            const excelMessage = item.excel_sync_status === "verified"
+                ? "y verificada en Excel."
+                : "; Excel sigue pendiente y se reintentará desde el Worker del servidor.";
+            setStatus("attendance-result", `${item.tipo === "entrada" ? "Entrada" : "Salida"} confirmada en Supabase ${excelMessage}`, "success");
             $("scan-next").hidden = false;
         } else if (item.estado === "necesita_revision") {
             setStatus("attendance-result", `${item.mensaje} La operación sigue visible para revisión; no está confirmada.`, "error");
-            $("continue-offline").hidden = true;
         }
     }
 
@@ -271,22 +283,30 @@
         let result;
         try { result = await response.json(); }
         catch (_) { throw Object.assign(new Error("El servidor respondió en un formato inesperado."), { status: response.status }); }
-        if (!response.ok || !result.csrf_token) throw Object.assign(new Error(result.error || "Inicia sesión como coordinador para sincronizar."), { status: response.status });
+        if (!response.ok || !result.csrf_token) throw Object.assign(new Error(
+            result.error || "Inicia sesión como coordinador para sincronizar."
+        ), {
+            status: response.status,
+            code: typeof result.codigo === "string" ? result.codigo : null,
+        });
         csrfToken = result.csrf_token;
     }
 
-    async function syncPending() {
+    async function syncPending(priorityOperationId = null) {
         if (syncing) return;
         if (!navigator.onLine) {
             setStatus("queue-status", "Sin conexión. Las operaciones se conservan en este dispositivo.", "error");
             return { ok: false, network: true };
         }
         syncing = true;
-        const button = $("sync-pending");
-        button.disabled = true;
+        let continueQueueAutomatically = false;
         try {
             await obtainCsrfToken();
-            const pending = (await queueAll()).filter((item) => ["pendiente", "sincronizando", "necesita_revision"].includes(item.estado)).sort((a, b) => a.ocurrio_en.localeCompare(b.ocurrio_en));
+            const pending = (await queueAll()).filter((item) => item.estado === "pendiente").sort((a, b) => {
+                if (priorityOperationId && a.operacion_id === priorityOperationId) return -1;
+                if (priorityOperationId && b.operacion_id === priorityOperationId) return 1;
+                return a.ocurrio_en.localeCompare(b.ocurrio_en);
+            });
             let hadPendingFailure = false;
             let hadConnectionFailure = false;
             let hadReview = false;
@@ -303,9 +323,20 @@
                         throw new Error("El servidor no confirmó esta operación. Se mantiene pendiente.");
                     }
                     item.estado = "confirmada";
-                    item.mensaje = "Confirmada en Supabase.";
+                    item.excel_sync_status = result.excel_sync?.status || (item.tipo === "visita" ? "cron_pending" : "pending");
+                    item.mensaje = item.tipo === "visita"
+                        ? (result.accion === "salida"
+                            ? "Salida de visita confirmada en Supabase."
+                            : "Entrada de visita confirmada en Supabase.")
+                        : (item.excel_sync_status === "verified"
+                            ? "Confirmada en Supabase y verificada en Excel."
+                            : "Confirmada en Supabase; Excel pendiente del Worker del servidor.");
                     item.confirmada_en = new Date().toISOString();
                     await queuePut(item);
+                    if (priorityOperationId && item.operacion_id === priorityOperationId) {
+                        continueQueueAutomatically = true;
+                        break;
+                    }
                 } catch (error) {
                     const networkFailure = isConnectivityError(error, { treat503AsServer: item.tipo === "visita" });
                     if (!networkFailure && error.status && error.status >= 400 && error.status < 500 && error.status !== 429) {
@@ -335,8 +366,14 @@
                 setStatus("queue-status", "Hay operaciones sin confirmación; siguen pendientes y no están guardadas en Supabase.", "error");
             } else if (hadReview) {
                 setStatus("queue-status", "Algunas operaciones requieren revisión del servidor; permanecen en la cola.", "error");
+            } else if (priorityOperationId) {
+                const remaining = (await queueAll()).some((item) => item.estado === "pendiente");
+                continueQueueAutomatically = continueQueueAutomatically && remaining;
+                setStatus("queue-status", remaining
+                    ? "Registro enviado. La cola restante continúa automáticamente."
+                    : "La cola automática está al día.", "success");
             } else {
-                setStatus("queue-status", "Sincronización revisada. Solo las respuestas confirmadas se marcan como sincronizadas.", "success");
+                setStatus("queue-status", "La cola automática está al día. Solo las respuestas confirmadas se marcan como sincronizadas.", "success");
             }
             if (!hadPendingFailure) retryAttempt = 0;
             return { ok: !hadPendingFailure, network: hadConnectionFailure };
@@ -358,21 +395,22 @@
             return { ok: false, network, error };
         } finally {
             syncing = false;
-            button.disabled = false;
             await renderQueue();
             await refreshActiveAttendanceStatus();
+            if (continueQueueAutomatically) window.setTimeout(() => void syncPending(), 0);
         }
     }
 
     async function localOpenShift(workerId) {
         const worker = fieldDirectory?.trabajadores?.find((row) => Number(row.id) === Number(workerId))
             || (Number(fieldDirectory?.coordinador?.id) === Number(workerId) ? fieldDirectory.coordinador : null);
-        let open = worker?.registro_abierto || null;
+        let open = Array.isArray(worker?.registros_abiertos) ? [...worker.registros_abiertos]
+            : (worker?.registro_abierto_ambiguo ? [{ ambigua: true }] : (worker?.registro_abierto ? [worker.registro_abierto] : []));
         const operations = (await queueAll()).filter((item) => Number(item.trabajador_id) === Number(workerId) && item.estado !== "confirmada")
             .sort((a, b) => a.ocurrio_en.localeCompare(b.ocurrio_en));
         for (const item of operations) {
-            if (item.tipo === "entrada") open = { fecha_entrada: item.ocurrio_en, cot: item.payload.cot, proyecto: item.payload.proyecto, local: true };
-            if (item.tipo === "salida") open = null;
+            if (item.tipo === "entrada") open.push({ fecha_entrada: item.ocurrio_en, cot: item.payload.cot, proyecto: item.payload.proyecto, local: true });
+            if (item.tipo === "salida") open = open.filter((entry) => Number(entry.id) !== Number(item.payload?.registro_asistencia_id));
         }
         return open;
     }
@@ -448,7 +486,7 @@
         target.classList.toggle("is-success", kind === "success");
     }
 
-    async function sendJson(url, body) {
+    async function sendJson(url, body, retryCsrf = true) {
         const response = await fetchFromServer(url, {
             method: "POST",
             credentials: "same-origin",
@@ -462,7 +500,16 @@
         let result;
         try { result = await response.json(); }
         catch (_) { throw Object.assign(new Error("El servidor respondió en un formato inesperado."), { status: response.status }); }
-        if (!response.ok) throw Object.assign(new Error(result.error || "No se pudo completar el registro."), { status: response.status });
+        const csrfRejected = response.status === 400
+            && result.error === "La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo.";
+        if (csrfRejected && retryCsrf) {
+            await obtainCsrfToken();
+            return sendJson(url, body, false);
+        }
+        if (!response.ok) throw Object.assign(new Error(result.error || "No se pudo completar el registro."), {
+            status: response.status,
+            code: typeof result.codigo === "string" ? result.codigo : null,
+        });
         return result;
     }
 
@@ -487,31 +534,105 @@
         });
     }
 
-    function showAttendanceTarget(worker, open, isCoordinator, notice, offlineChoice = false) {
+    function showAttendanceTarget(worker, open, isCoordinator, notice, offlineChoice = false, useCoordinatorId = false) {
         pendingAttendanceOperationId = null;
-        selectedAction = open ? "salida" : "entrada";
+        const openRows = Array.isArray(open) ? open : (open ? [open] : []);
+        const ambiguous = openRows.some((row) => row?.ambigua) || !!worker.registro_abierto_ambiguo;
+        visibleOpenAttendance = ambiguous ? [] : openRows.filter((row) => row && !row.ambigua);
+        const hasOpen = visibleOpenAttendance.length > 0;
+        selectedAction = hasOpen ? "salida" : "entrada";
+        const missingProjectContext = selectedAction === "entrada" && (!contextCot || !contextProject);
+        const openSelect = $("open-attendance-select");
+        const openSelectLabel = $("open-attendance-select-label");
+        openSelect.replaceChildren();
+        selectedAttendanceRecordId = null;
+        const selectableRows = visibleOpenAttendance.filter((row) => Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0);
+        if (selectedAction === "salida" && visibleOpenAttendance.length > 1) {
+            openSelectLabel.hidden = false;
+            openSelect.hidden = false;
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            setText(placeholder, "Selecciona un tramo");
+            placeholder.disabled = true;
+            placeholder.selected = true;
+            openSelect.appendChild(placeholder);
+            visibleOpenAttendance.forEach((row) => {
+                const option = document.createElement("option");
+                option.value = row.id == null ? "" : String(row.id);
+                const label = `${formatDate(row.fecha_entrada)} · ${row.proyecto || "Proyecto pendiente"} · ${row.cot || "COT pendiente"}`;
+                setText(option, row.id == null ? `${label} · ID no disponible` : label);
+                option.disabled = row.id == null;
+                openSelect.appendChild(option);
+            });
+            if (selectableRows.length === 1) {
+                selectedAttendanceRecordId = Number(selectableRows[0].id);
+                openSelect.value = String(selectedAttendanceRecordId);
+            }
+        } else {
+            openSelectLabel.hidden = true;
+            openSelect.hidden = true;
+            if (selectedAction === "salida" && selectableRows.length === 1) {
+                selectedAttendanceRecordId = Number(selectableRows[0].id);
+            }
+        }
         selectedOffline = offlineChoice;
-        selectedWorkerId = isCoordinator ? null : worker.id;
-        selectedQr = isCoordinator ? (worker.qr || "") : "";
+        selectedWorkerId = isCoordinator && !useCoordinatorId ? null : worker.id;
+        selectedQr = isCoordinator && !useCoordinatorId ? (worker.qr || "") : "";
         setText("worker-name", worker.nombre || "Coordinador");
-        setText("worker-detail", worker.cargo || (isCoordinator ? "Coordinador" : "Operario"));
+        const roleLabel = worker.codigo === "GR" || isCoordinator
+            ? `${worker.cargo || "Coordinador"} · GR`
+            : (worker.cargo || "Operario");
+        setText("worker-detail", roleLabel);
         $("attendance-observations").value = "";
         const openDetail = $("open-attendance-detail");
-        if (open) {
-            setText(openDetail, `Entrada abierta · Hora Colombia: ${formatDate(open.fecha_entrada)} · ${open.cot || "COT pendiente"} · ${open.proyecto || "Proyecto pendiente"}`);
+        const detailsRow = selectedAttendanceRecordId
+            ? visibleOpenAttendance.find((row) => Number(row.id) === selectedAttendanceRecordId)
+            : visibleOpenAttendance.length === 1 ? visibleOpenAttendance[0] : null;
+        if (selectedAction === "salida") {
+            setText("project-context-label", "SALIDA AUTOMÁTICA");
+            setText("project-context", detailsRow
+                ? `Se cerrará el tramo #${detailsRow.id}: ${detailsRow.proyecto || "Proyecto"} · ${detailsRow.cot || "sin COT"}.`
+                : `${visibleOpenAttendance.length} tramos abiertos. Selecciona exactamente el que vas a cerrar.`);
+        } else if (!missingProjectContext) {
+            setText("project-context-label", "PROYECTO ACTIVO");
+            setText("project-context", `${contextCot} | ${contextProject}`);
+        }
+        if (hasOpen) {
+            setText(openDetail, detailsRow
+                ? `Entrada abierta · Hora Colombia: ${formatDate(detailsRow.fecha_entrada)} · ${detailsRow.cot || "COT pendiente"} · ${detailsRow.proyecto || "Proyecto pendiente"}`
+                : `${visibleOpenAttendance.length} entradas abiertas. Selecciona el tramo exacto que vas a cerrar.`);
             openDetail.hidden = false;
         } else {
             openDetail.hidden = true;
         }
-        setText("confirm-attendance", offlineChoice
-            ? "Continuar sin conexión"
-            : (selectedAction === "entrada" ? "Confirmar entrada" : "Confirmar salida"));
-        $("confirm-attendance").disabled = false;
-        $("continue-offline").hidden = true;
-        setText("attendance-result", notice || "");
+        setText("confirm-attendance", selectedAction === "entrada" ? "Confirmar entrada" : "Confirmar salida");
+        const exactSelectionMissing = selectedAction === "salida" && (!selectedAttendanceRecordId || selectableRows.length !== visibleOpenAttendance.length);
+        $("confirm-attendance").disabled = ambiguous || missingProjectContext || exactSelectionMissing;
+        if (ambiguous) {
+            setText("attendance-result", "No se pudo cargar la lista de entradas abiertas con seguridad. No se registró la operación.");
+            $("attendance-result").classList.add("is-error");
+        } else if (missingProjectContext) {
+            setText("attendance-result", "No hay un tramo abierto. Regresa, ingresa el COT y el proyecto, y vuelve a identificar al trabajador para iniciar la entrada.");
+            $("attendance-result").classList.add("is-error");
+        } else if (exactSelectionMissing) {
+            setText("attendance-result", "Selecciona un tramo con identificador disponible para cerrar exactamente esa entrada. Las entradas locales aún no confirmadas en Supabase no se pueden cerrar sin conexión.");
+            $("attendance-result").classList.add("is-error");
+        } else {
+            setText("attendance-result", notice || "");
+            $("attendance-result").classList.remove("is-error");
+        }
         $("scan-next").hidden = true;
         $("worker-card").hidden = false;
     }
+
+    $("open-attendance-select").addEventListener("change", (event) => {
+        const value = Number(event.currentTarget.value);
+        selectedAttendanceRecordId = Number.isSafeInteger(value) && value > 0 ? value : null;
+        const row = visibleOpenAttendance.find((item) => Number(item.id) === selectedAttendanceRecordId);
+        if (row) setText("open-attendance-detail", `Entrada abierta · Hora Colombia: ${formatDate(row.fecha_entrada)} · ${row.cot || "COT pendiente"} · ${row.proyecto || "Proyecto pendiente"}`);
+        $("confirm-attendance").disabled = !selectedAttendanceRecordId;
+        setStatus("attendance-result", row ? "Tramo seleccionado. La salida se asociará a este registro." : "Selecciona un tramo abierto.", row ? "success" : "error");
+    });
 
     updateConnectionStatus();
     if ("serviceWorker" in navigator) {
@@ -530,11 +651,9 @@
         retryAttempt = 0;
         if (retryTimer) window.clearTimeout(retryTimer);
         retryTimer = null;
-        if (!pendingVisitOperation) {
-            visitOfflineChoice = false;
-            if (visitCoordinatorId) setText("register-visit", "Registrar visita");
-        }
-        if (!$("worker-card").hidden && $("continue-offline").hidden) {
+        visitOfflineChoice = false;
+        if (visitCoordinatorId) setText("register-visit", "Registrar visita");
+        if (!$("worker-card").hidden) {
             selectedOffline = false;
         }
         void refreshDirectory();
@@ -544,11 +663,11 @@
         updateConnectionStatus();
         if (!$("worker-card").hidden) {
             selectedOffline = true;
-            setText("confirm-attendance", "Continuar sin conexión");
+            setText("confirm-attendance", selectedAction === "entrada" ? "Confirmar entrada" : "Confirmar salida");
         }
-        if (visitCoordinatorId && !pendingVisitOperation) {
+        if (visitCoordinatorId) {
             visitOfflineChoice = true;
-            setText("register-visit", "Continuar sin conexión");
+            setText("register-visit", "Registrar visita");
         }
     });
     window.addEventListener("pageshow", () => { updateConnectionStatus(); if (navigator.onLine) void syncPending(); });
@@ -557,7 +676,6 @@
         if (document.visibilityState === "visible" && navigator.onLine) void syncPending();
     });
     $("refresh-directory").addEventListener("click", refreshDirectory);
-    $("sync-pending").addEventListener("click", syncPending);
     void loadCachedDirectory().then(async () => {
         await renderQueue();
         if (navigator.onLine) void syncPending();
@@ -568,6 +686,29 @@
         button.addEventListener("click", () => {
             scanPurpose = "attendance";
             showSection(button.dataset.show);
+        });
+    });
+    document.querySelectorAll("[data-attendance-action]").forEach((button) => {
+        button.addEventListener("click", () => {
+            requestedAction = button.dataset.attendanceAction;
+            scanPurpose = "attendance";
+            $("worker-card").hidden = true;
+            if (requestedAction === "entrada") {
+                contextCot = "";
+                contextProject = "";
+                $("cot").value = "";
+                $("proyecto").value = "";
+                showSection("cot-flow");
+                return;
+            }
+            contextCot = "";
+            contextProject = "";
+            setText("project-context-label", "SALIDA");
+            setText("project-context", "Proyecto y COT se recuperarán de la entrada abierta del trabajador.");
+            setText("scanner-title", "Escanea el QR del trabajador para registrar la salida");
+            setText("scanner-description", "La salida cerrará la entrada abierta. No vuelvas a escribir proyecto ni COT.");
+            $("manual-id-form").hidden = false;
+            showSection("scanner-flow");
         });
     });
     document.querySelectorAll("[data-back]").forEach((button) => {
@@ -589,13 +730,15 @@
         const form = new FormData(event.currentTarget);
         contextCot = String(form.get("cot") || "").trim();
         contextProject = String(form.get("proyecto") || "").trim();
+        requestedAction = "entrada";
         if (!contextCot || !contextProject) return;
+        setText("project-context-label", "PROYECTO ACTIVO");
         setText("project-context", `${contextCot} | ${contextProject}`);
         $("worker-card").hidden = true;
         showSection("scanner-flow");
         $("manual-id-form").hidden = false;
-        setText("scanner-title", "Escanea el QR del trabajador o tu QR de coordinador");
-        setText("scanner-description", "El coordinador solo puede registrar su propia asistencia; el personal debe estar activo para iniciar un turno.");
+        setText("scanner-title", "Escanea el QR de un operario o coordinador");
+        setText("scanner-description", "El personal activo puede iniciar asistencia; cada participante registra su propio tramo.");
     });
 
     async function findWorker(qr) {
@@ -606,7 +749,6 @@
                 coordinatorQr = qr;
                 visitCoordinatorId = Number(result.coordinador.id || fieldDirectory?.coordinador?.id);
                 visitOfflineChoice = false;
-                pendingVisitOperation = null;
                 setText("visit-coordinator-confirmation", `Coordinador identificado: ${result.coordinador.nombre}.`);
                 $("visit-coordinator-confirmation").classList.remove("is-error");
                 $("visit-coordinator-confirmation").classList.add("is-success");
@@ -620,8 +762,8 @@
                     coordinatorQr = qr;
                     visitCoordinatorId = Number(cached.id);
                     visitOfflineChoice = true;
-                    setText("register-visit", "Continuar sin conexión");
-                    setText("visit-coordinator-confirmation", "No se pudo contactar con el servidor. El QR coincide con el coordinador guardado; pulsa «Continuar sin conexión». Se validará al sincronizar.");
+                    setText("register-visit", "Registrar visita");
+                    setText("visit-coordinator-confirmation", "Sin conexión con el servidor. Se usará el directorio guardado y la visita se validará automáticamente al recuperar conexión.");
                     $("register-visit").disabled = false;
                     $("visit-participants-stage").hidden = false;
                     showSection("visit-flow");
@@ -657,14 +799,14 @@
         try {
             const result = await sendJson("/api/asistencia/qr", { qr });
             const isCoordinator = result.trabajador.perfil === "coordinador";
-            showAttendanceTarget({ ...result.trabajador, qr }, result.registro_abierto, isCoordinator);
+            showAttendanceTarget({ ...result.trabajador, qr }, result.registros_abiertos || result.registro_abierto, isCoordinator);
             setStatus(cameraStatus, "Código encontrado. Revisa el nombre y confirma la acción.", "success");
         } catch (error) {
             const cached = cachedWorkerByQr(qr);
             if (isConnectivityError(error) && cached) {
                 const open = await localOpenShift(cached.id);
-                showAttendanceTarget(cached, open, cached.id === fieldDirectory?.coordinador?.id,
-                    "El QR coincide con el directorio local. Pulsa «Continuar sin conexión»; el servidor comprobará estado y turno al sincronizar.", true);
+                showAttendanceTarget(cached, open, cached.perfil === "coordinador" || cached.id === fieldDirectory?.coordinador?.id,
+                    "El QR coincide con el directorio local. La operación se validará automáticamente al recuperar conexión.", true);
                 setStatus(cameraStatus, "No se pudo consultar el servidor por falta de conexión. Puedes continuar con el directorio local.", "error");
             } else {
                 setStatus(cameraStatus, isConnectivityError(error)
@@ -734,7 +876,7 @@
     $("start-camera").addEventListener("click", startCamera);
     $("identify-visit-coordinator").addEventListener("click", () => {
         scanPurpose = "visit-coordinator";
-        setText("scanner-title", "Identifica al coordinador");
+        setText("scanner-title", "Identifica al coordinador de la sesión");
         setText("scanner-description", "El QR debe pertenecer a la cuenta de coordinador que inició esta sesión.");
         // La cédula sirve únicamente para trabajadores y no es un método
         // alternativo de identificación del coordinador para una visita.
@@ -767,7 +909,6 @@
             coordinatorQr = "";
             visitCoordinatorId = Number(result.coordinador.id);
             visitOfflineChoice = false;
-            pendingVisitOperation = null;
             setText("visit-coordinator-confirmation", `Coordinador identificado: ${result.coordinador.nombre}.`);
             $("visit-coordinator-confirmation").classList.remove("is-error");
             $("visit-coordinator-confirmation").classList.add("is-success");
@@ -815,22 +956,30 @@
     $("manual-id-form").addEventListener("submit", async (event) => {
         event.preventDefault();
         if (scanPurpose !== "attendance") {
-            setStatus("identification-status", "La identificación solo permite buscar trabajadores para asistencia; no autentica al coordinador. Escanea el QR asociado a tu sesión.", "error");
+            setStatus("identification-status", "La identificación sirve para seleccionar al participante de asistencia; no inicia sesión ni cambia quién registra la operación.", "error");
             return;
         }
         const identificacion = String(new FormData(event.currentTarget).get("identificacion") || "").trim();
         const status = $("identification-status");
-        setStatus(status, "Buscando trabajador activo…");
+        setStatus(status, "Buscando personal activo…");
         try {
             const result = await sendJson("/api/asistencia/buscar-identificacion", { identificacion });
-            showAttendanceTarget(result.trabajador, result.registro_abierto, false);
-            setStatus(status, "Trabajador activo encontrado. Confirma la operación.", "success");
+            const isCoordinator = result.trabajador.perfil === "coordinador";
+            showAttendanceTarget(
+                result.trabajador,
+                result.registros_abiertos || result.registro_abierto,
+                isCoordinator,
+                undefined,
+                false,
+                isCoordinator,
+            );
+            setStatus(status, `${isCoordinator ? "Coordinador" : "Trabajador"} activo encontrado. Confirma la operación.`, "success");
         } catch (error) {
             const cached = cachedWorkerByIdentification(identificacion);
             if (isConnectivityError(error) && cached) {
                 const open = await localOpenShift(cached.id);
-                showAttendanceTarget(cached, open, false,
-                    "La identificación coincide con el directorio local. Pulsa «Continuar sin conexión»; el servidor validará vigencia y turno al sincronizar.", true);
+                showAttendanceTarget(cached, open, cached.perfil === "coordinador",
+                    "La identificación coincide con el directorio local. La operación se validará automáticamente al recuperar conexión.", true);
                 setStatus(status, "No se pudo contactar con el servidor: coincidencia local encontrada. La cédula no autentica ni sustituye tu sesión.", "error");
             } else {
                 setStatus(status, isConnectivityError(error)
@@ -843,7 +992,6 @@
     $("confirm-attendance").addEventListener("click", async (event) => {
         const button = event.currentTarget;
         button.disabled = true;
-        $("continue-offline").hidden = true;
         try {
             let operation = pendingAttendanceOperationId
                 ? (await queueAll()).find((item) => item.operacion_id === pendingAttendanceOperationId)
@@ -868,6 +1016,11 @@
                 if (selectedAction === "entrada") {
                     payload.cot = contextCot;
                     payload.proyecto = contextProject;
+                } else if (selectedAttendanceRecordId) {
+                    payload.registro_asistencia_id = selectedAttendanceRecordId;
+                } else {
+                    setStatus("attendance-result", "No hay una entrada identificada con seguridad para cerrar. Selecciona un tramo abierto y vuelve a intentarlo.", "error");
+                    return;
                 }
                 const observaciones = $("attendance-observations").value.trim();
                 if (observaciones) payload.observaciones = observaciones;
@@ -890,21 +1043,23 @@
                 return;
             }
             if (!navigator.onLine) {
-                setStatus("attendance-result", `Se perdió la conexión. La operación ${operation.operacion_id} quedó pendiente localmente y no está guardada en Supabase.`, "error");
-                $("continue-offline").hidden = false;
+                setStatus("attendance-result", `La operación ${operation.operacion_id} quedó pendiente en este dispositivo. Se enviará automáticamente al recuperar conexión; aún no está confirmada en Supabase.`, "success");
+                $("scan-next").hidden = false;
                 return;
             }
-            const syncResult = await syncPending();
+            const syncResult = await syncPending(operation.operacion_id);
             const saved = (await queueAll()).find((item) => item.operacion_id === operation.operacion_id);
             if (saved?.estado === "confirmada") {
                 const action = selectedAction === "entrada" ? "Entrada" : "Salida";
-                setStatus("attendance-result", `${action} confirmada en Supabase.`, "success");
+                setStatus("attendance-result", saved.excel_sync_status === "verified"
+                    ? `${action} confirmada en Supabase y verificada en Excel.`
+                    : `${action} confirmada en Supabase; Excel pendiente del Worker del servidor.`, "success");
                 $("scan-next").hidden = false;
             } else if (saved?.estado === "necesita_revision") {
                 setStatus("attendance-result", `${saved.mensaje} La operación permanece visible para revisión; no está confirmada en Supabase.`, "error");
             } else if (syncResult?.network || saved?.causa === "conectividad") {
-                setStatus("attendance-result", `Falló la conexión durante el registro. La operación ${operation.operacion_id} quedó pendiente localmente. Pulsa «Continuar sin conexión» para seguir; se reintentará automáticamente.`, "error");
-                $("continue-offline").hidden = false;
+                setStatus("attendance-result", `La conexión se interrumpió. La operación ${operation.operacion_id} quedó pendiente en este dispositivo y se reintentará automáticamente; aún no está confirmada en Supabase.`, "success");
+                $("scan-next").hidden = false;
             } else if (saved?.causa === "servidor") {
                 setStatus("attendance-result", "El servidor no confirmó el registro por un error temporal. Sigue pendiente y no está guardado en Supabase; se reintentará automáticamente.", "error");
             } else {
@@ -923,12 +1078,13 @@
                 localState: saved?.estado || "sin_registro_local",
             });
             if (saved?.estado === "confirmada") {
-                setStatus("attendance-result", `${selectedAction === "entrada" ? "Entrada" : "Salida"} confirmada en Supabase.`, "success");
-                $("continue-offline").hidden = true;
+                setStatus("attendance-result", saved.excel_sync_status === "verified"
+                    ? `${selectedAction === "entrada" ? "Entrada" : "Salida"} confirmada en Supabase y verificada en Excel.`
+                    : `${selectedAction === "entrada" ? "Entrada" : "Salida"} confirmada en Supabase; Excel pendiente del Worker del servidor.`, "success");
                 $("scan-next").hidden = false;
             } else if (isConnectivityError(error) && saved) {
-                setStatus("attendance-result", `Se perdió la conexión. La operación ${saved.operacion_id} sigue pendiente localmente; pulsa «Continuar sin conexión».`, "error");
-                $("continue-offline").hidden = false;
+                setStatus("attendance-result", `La conexión se interrumpió. La operación ${saved.operacion_id} sigue pendiente en este dispositivo y se reintentará automáticamente; aún no está confirmada en Supabase.`, "success");
+                $("scan-next").hidden = false;
             } else {
                 const savedMessage = saved
                     ? `La operación está en IndexedDB con estado «${saved.estado}»; no se considera confirmada en Supabase.`
@@ -938,15 +1094,11 @@
         }
     });
 
-    $("continue-offline").addEventListener("click", () => {
-        $("continue-offline").hidden = true;
-        $("scan-next").hidden = false;
-        setStatus("attendance-result", "Continuando sin conexión. La operación permanece pendiente y se enviará al servidor cuando vuelva la conexión.", "success");
-    });
-
     $("scan-next").addEventListener("click", () => {
         selectedQr = "";
         selectedWorkerId = null;
+        selectedAttendanceRecordId = null;
+        visibleOpenAttendance = [];
         selectedOffline = false;
         pendingAttendanceOperationId = null;
         $("worker-card").hidden = true;
@@ -956,14 +1108,6 @@
     const visitButton = $("register-visit");
     visitButton.addEventListener("click", async () => {
         const status = $("visit-status");
-        if (pendingVisitOperation) {
-            pendingVisitOperation = null;
-            lastVisitOperationId = null;
-            visitOfflineChoice = false;
-            setText(visitButton, "Registrar visita");
-            setStatus(status, "La visita sigue pendiente en este dispositivo. No está confirmada en Supabase y se reintentará al recuperar conexión.", "success");
-            return;
-        }
         if (!visitCoordinatorId || !visitProject) {
             setStatus(status, "Completa el proyecto e identifica al coordinador de la sesión antes de registrar.", "error");
             return;
@@ -974,7 +1118,7 @@
                 ? (await queueAll()).find((item) => item.operacion_id === lastVisitOperationId)
                 : null;
             if (operation?.estado === "confirmada") {
-                setStatus(status, "Visita confirmada en Supabase.", "success");
+                setStatus(status, operation.mensaje || "Visita confirmada en Supabase.", "success");
                 lastVisitOperationId = null;
                 setText(visitButton, "Registrar otra visita");
                 return;
@@ -1010,26 +1154,26 @@
                 return;
             }
             if (!navigator.onLine) {
-                pendingVisitOperation = operation;
                 visitOfflineChoice = true;
-                setText(visitButton, "Continuar sin conexión");
-                setStatus(status, `La conexión se perdió. La visita ${operation.operacion_id} quedó pendiente localmente y no está guardada en Supabase. Pulsa «Continuar sin conexión».`, "error");
+                setText(visitButton, "Registrar otra visita");
+                lastVisitOperationId = null;
+                setStatus(status, `La visita ${operation.operacion_id} quedó pendiente en este dispositivo y se enviará automáticamente al recuperar conexión; aún no está confirmada en Supabase.`, "success");
                 return;
             }
-            const syncResult = await syncPending();
+            const syncResult = await syncPending(operation.operacion_id);
             const saved = (await queueAll()).find((item) => item.operacion_id === operation.operacion_id);
             if (saved?.estado === "confirmada") {
-                setStatus(status, "Visita confirmada en Supabase.", "success");
+                setStatus(status, saved.mensaje || "Visita confirmada en Supabase.", "success");
                 lastVisitOperationId = null;
                 setText(visitButton, "Registrar otra visita");
             } else if (saved?.estado === "necesita_revision") {
                 setStatus(status, `${saved.mensaje} La visita permanece en la cola para revisión; no está confirmada.`, "error");
                 setText(visitButton, "Registrar otra visita");
             } else if (syncResult?.network || saved?.causa === "conectividad") {
-                pendingVisitOperation = operation;
                 visitOfflineChoice = true;
-                setText(visitButton, "Continuar sin conexión");
-                setStatus(status, `Se perdió la conexión. La visita ${operation.operacion_id} quedó pendiente y no está guardada en Supabase. Pulsa «Continuar sin conexión» para seguir.`, "error");
+                setText(visitButton, "Registrar otra visita");
+                lastVisitOperationId = null;
+                setStatus(status, `La conexión se interrumpió. La visita ${operation.operacion_id} quedó pendiente en este dispositivo y se reintentará automáticamente; aún no está confirmada en Supabase.`, "success");
             } else {
                 const serverMessage = saved?.causa === "servidor" && saved.mensaje
                     ? `El servidor respondió: ${saved.mensaje}`
@@ -1047,14 +1191,14 @@
                 localState: saved?.estado || "sin_registro_local",
             });
             if (saved?.estado === "confirmada") {
-                setStatus(status, "Visita confirmada en Supabase.", "success");
+                setStatus(status, saved.mensaje || "Visita confirmada en Supabase.", "success");
                 lastVisitOperationId = null;
                 setText(visitButton, "Registrar otra visita");
             } else if (isConnectivityError(error) && saved) {
-                pendingVisitOperation = saved;
                 visitOfflineChoice = true;
-                setText(visitButton, "Continuar sin conexión");
-                setStatus(status, `La visita ${saved.operacion_id} sigue pendiente localmente.`, "error");
+                setText(visitButton, "Registrar otra visita");
+                lastVisitOperationId = null;
+                setStatus(status, `La visita ${saved.operacion_id} sigue pendiente en este dispositivo y se reintentará automáticamente; aún no está confirmada en Supabase.`, "success");
             } else {
                 const savedMessage = saved
                     ? `La visita está en IndexedDB con estado «${saved.estado}»; no se considera confirmada en Supabase.`

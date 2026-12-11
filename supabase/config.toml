@@ -1,0 +1,4 @@
+project_id = "zgburatrkttksnhynpid"
+
+[functions.sheets-worker]
+verify_jwt = true

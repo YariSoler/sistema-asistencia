@@ -84,5 +84,19 @@
         mostrarAcceso();
     </script>
     {% endif %}
+    <script>
+        const personForm = document.querySelector('.person-form-card');
+        const submitButton = personForm?.querySelector('button[type="submit"]');
+        personForm?.addEventListener('submit', () => {
+            if (!submitButton) return;
+            submitButton.disabled = true;
+            submitButton.textContent = 'Guardando…';
+        });
+        window.addEventListener('pageshow', () => {
+            if (!submitButton) return;
+            submitButton.disabled = false;
+            submitButton.textContent = '{{ 'Guardar cambios' if persona else 'Registrar trabajador' }}';
+        });
+    </script>
 </body>
 </html>

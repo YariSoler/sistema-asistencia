@@ -12,11 +12,12 @@
     <div class="section-title"><h2>Registrar novedad</h2><span class="muted">El registro conserva el motivo y el responsable</span></div>
     <form class="admin-filter-card novelty-form" method="post" action="{{ url_for('novedades_admin') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <div class="form-field form-field--wide"><label for="novedad-trabajador">Trabajador</label>
+        <input type="hidden" name="idempotency_key" value="{{ form_data.get('idempotency_key', '') }}">
+        <div class="form-field form-field--wide"><label for="novedad-trabajador">Trabajador o coordinador</label>
             <select id="novedad-trabajador" name="trabajador_id" required>
                 <option value="">Selecciona una persona</option>
                 {% for trabajador in trabajadores %}
-                <option value="{{ trabajador.id }}" {% if form_data.get('trabajador_id', '')|string == trabajador.id|string %}selected{% endif %}>{{ trabajador.nombre }} · {{ trabajador.cargo or 'Sin cargo' }}{% if trabajador.estado != 'activo' %} · Inactivo{% endif %}</option>
+                <option value="{{ trabajador.id }}" {% if form_data.get('trabajador_id', '')|string == trabajador.id|string %}selected{% endif %}>{{ trabajador.nombre }} · {{ trabajador.identificacion or 'Sin identificación' }} · {{ trabajador.perfil|capitalize }}</option>
                 {% endfor %}
             </select>
         </div>
@@ -33,6 +34,122 @@
         <div class="form-field form-field--wide form-actions"><button class="button button-primary" type="submit">Guardar novedad</button></div>
     </form>
 </section>
+
+<script>
+(() => {
+    const form = document.querySelector(".novelty-form");
+    if (!form || !window.indexedDB) return;
+    const keyField = form.elements.namedItem("idempotency_key");
+    const submitButton = form.querySelector('button[type="submit"]');
+    const status = document.createElement("p");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    status.className = "admin-data-notice";
+    form.before(status);
+
+    const dbReady = new Promise((resolve, reject) => {
+        const request = indexedDB.open("asistencia-novedades-pendientes", 1);
+        request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains("queue")) {
+                request.result.createObjectStore("queue", { keyPath: "idempotency_key" });
+            }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+    function store(mode, action) {
+        return dbReady.then(db => new Promise((resolve, reject) => {
+            const tx = db.transaction("queue", mode);
+            const req = action(tx.objectStore("queue"));
+            let result;
+            req.onsuccess = () => result = req.result;
+            tx.oncomplete = () => resolve(result);
+            tx.onerror = tx.onabort = () => reject(tx.error || req.error);
+        }));
+    }
+    const list = () => store("readonly", queue => queue.getAll());
+    const save = entry => store("readwrite", queue => queue.put(entry));
+    const remove = key => store("readwrite", queue => queue.delete(key));
+    const newKey = () => crypto.randomUUID
+        ? crypto.randomUUID().replaceAll("-", "")
+        : Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+    const toFormData = fields => {
+        const data = new FormData();
+        for (const [key, value] of Object.entries(fields)) data.append(key, value ?? "");
+        return data;
+    };
+    let sending = false;
+    async function send(entry, fromQueue = false) {
+        const response = await fetch(form.action, {
+            method: "POST", credentials: "same-origin", headers: { Accept: "application/json" },
+            body: toFormData(entry.fields),
+        });
+        if (response.redirected) throw Object.assign(new Error("La sesión terminó. Inicia sesión para enviar la novedad pendiente."), { permanent: true });
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && ["saved", "already_received"].includes(data.status)) {
+            if (fromQueue) await remove(entry.idempotency_key);
+            status.textContent = fromQueue ? "Novedad enviada a Supabase automáticamente." : "Novedad guardada en Supabase. Excel la recibe en segundo plano.";
+            if (!fromQueue) window.location.assign(form.action);
+            return true;
+        }
+        if (data.retryable || response.status >= 500) throw Object.assign(new Error(data.error || "Sin conexión con Supabase."), { retryable: true });
+        throw Object.assign(new Error(data.error || "Revisa los datos del formulario."), { permanent: true });
+    }
+    async function flush() {
+        if (sending || !navigator.onLine) return;
+        sending = true;
+        try {
+            for (const entry of await list()) {
+                try { await send(entry, true); }
+                catch (error) {
+                    status.textContent = error.permanent
+                        ? `La novedad pendiente requiere atención: ${error.message}`
+                        : "Novedad guardada en este dispositivo; se enviará automáticamente cuando vuelva la conexión.";
+                    if (error.permanent) break;
+                    break;
+                }
+            }
+        } catch (_) {
+            status.textContent = "No se pudo consultar la cola local; conserva abierta esta página e intenta cuando vuelva la conexión.";
+        } finally { sending = false; }
+    }
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!form.reportValidity() || sending) return;
+        if (!keyField.value) keyField.value = newKey();
+        const entry = { idempotency_key: keyField.value, fields: Object.fromEntries(new FormData(form).entries()) };
+        sending = true;
+        submitButton.disabled = true;
+        status.textContent = "Guardando novedad en Supabase…";
+        try {
+            await send(entry);
+        } catch (error) {
+            if (error.retryable || !navigator.onLine || error instanceof TypeError) {
+                try {
+                    await save(entry);
+                    status.textContent = "Novedad guardada en este dispositivo; Supabase la recibirá automáticamente cuando vuelva la conexión.";
+                    keyField.value = newKey();
+                } catch (_) {
+                    status.textContent = "No se pudo confirmar Supabase ni guardar una copia local. Conserva esta página y vuelve a intentar.";
+                    sending = false;
+                    submitButton.disabled = false;
+                    return;
+                }
+            } else {
+                status.textContent = error.message || "No se pudo guardar la novedad.";
+                sending = false;
+                submitButton.disabled = false;
+                return;
+            }
+        }
+        sending = false;
+        submitButton.disabled = false;
+    });
+    window.addEventListener("online", flush);
+    void flush();
+    window.setInterval(flush, 15000);
+})();
+</script>
 
 <section class="admin-section">
     <div class="section-title"><h2>Consultar novedades</h2><span class="muted">Filtra por periodo, trabajador o tipo</span></div>

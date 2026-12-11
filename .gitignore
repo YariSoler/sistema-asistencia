@@ -1,16 +1,38 @@
 # Entornos virtuales locales
 venv/
 .venv/
+env/
+ENV/
 
 # Configuración y credenciales locales
 .env
 .env.*
 !.env.example
 secrets/
+**/secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+service-account*.json
+
+# Deno, Node.js, Vite y caches de herramientas
+**/.deno-cache/
+node_modules/
+.npm/
+/.vercel/
+pytest-cache-files-*/
+coverage/
+htmlcov/
+.coverage
+.coverage.*
+*.egg-info/
 
 # Cachés y artefactos generados por Python y pytest
 __pycache__/
 *.py[cod]
+*.pyo
 .pytest_cache/
 
 # Temporales locales de pip y comprobaciones
@@ -22,3 +44,16 @@ permission-probe/
 /write-check.tmp
 /*.tmp
 /*.temp
+
+# Archivos locales de ejecución y copias históricas: resguardados fuera del proyecto
+/backups/
+/work/
+*.log
+npm-debug.log*
+
+# Archivos locales excluidos
+/respaldos-reinicio-asistencia-20261209/
+/supabase/.temp/
+/sistema-asistencia-remoto diff --cached --name-only
+
+*diff --cached --name-only*

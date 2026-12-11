@@ -1,0 +1,7 @@
+{
+  "imports": {
+    "@azure/msal-node": "npm:@azure/msal-node@7.2.3",
+    "@xmldom/xmldom": "npm:@xmldom/xmldom@0.9.8",
+    "fflate": "npm:fflate@0.8.2"
+  }
+}

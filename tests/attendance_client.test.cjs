@@ -37,6 +37,8 @@ class Element {
     }
     replaceChildren() { this.children = []; }
     appendChild(child) { this.children.push(child); }
+    append(...children) { this.children.push(...children); }
+    setAttribute(name, value) { this[name] = value; }
     reset() { this.value = ""; this.values = {}; }
     async play() {}
 }
@@ -108,9 +110,10 @@ function createHarness(harnessOptions = {}) {
     const ids = [
         "flow-choice", "cot-flow", "scanner-flow", "visit-flow", "offline-flow", "camera-preview", "connection-status", "directory-status",
         "refresh-directory", "queue-status", "pending-count", "pending-operations", "sync-pending", "cot-form", "cot",
-        "proyecto", "project-context", "worker-card", "manual-id-form", "manual-id", "identification-status", "camera-status",
+        "proyecto", "project-context", "project-context-label", "worker-card", "manual-id-form", "manual-id", "identification-status", "camera-status",
         "scanner-title", "scanner-description", "camera-placeholder", "start-camera", "worker-name", "worker-detail",
-        "open-attendance-detail", "confirm-attendance", "continue-offline", "attendance-result", "scan-next",
+        "open-attendance-detail", "open-attendance-select-label", "open-attendance-select",
+        "confirm-attendance", "continue-offline", "attendance-result", "scan-next",
         "attendance-observations",
         "visit-coordinator-confirmation", "register-visit", "identify-visit-coordinator", "visit-status",
         "visit-project-form", "visit-project", "visit-identification-stage", "visit-project-context",
@@ -142,9 +145,15 @@ function createHarness(harnessOptions = {}) {
     const fetch = async (url, requestOptions = {}) => {
         requests.push({ url, options: requestOptions });
         if (url === "/api/asistencia/directorio-offline") return response(200, directory);
-        if (url === "/api/asistencia/buscar-identificacion") return harnessOptions.identificationResponse || response(200, {
-            trabajador: { id: 15, nombre: "Ana Prueba", cargo: "Operario" }, accion: "entrada", registro_abierto: null,
-        });
+        if (url === "/api/asistencia/buscar-identificacion") {
+            if (harnessOptions.csrfFailureOnce && !harnessOptions.csrfFailureUsed) {
+                harnessOptions.csrfFailureUsed = true;
+                return response(400, { error: "La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo." });
+            }
+            return harnessOptions.identificationResponse || response(200, {
+                trabajador: { id: 15, nombre: "Ana Prueba", cargo: "Operario" }, accion: "entrada", registro_abierto: null,
+            });
+        }
         if (url === "/api/asistencia/csrf") return response(200, { csrf_token: "csrf-test" });
         if (url === "/api/visitas-tecnicas/verificar-coordinador") return harnessOptions.coordinatorQrResponse || response(200, { coordinador: { id: 7, nombre: "Coordinador" } });
         if (url === "/api/visitas-tecnicas/verificar-coordinador-identificacion") return harnessOptions.coordinatorIdResponse || response(200, { coordinador: { id: 7, nombre: "Coordinador" } });
@@ -170,11 +179,17 @@ function createHarness(harnessOptions = {}) {
         }
         throw new Error(`Unexpected request ${url}`);
     };
+    const createdElements = [];
     const document = {
-        getElementById: (id) => elements.get(id) || null,
+        getElementById: (id) => elements.get(id) || createdElements.find((element) => element.id === id) || null,
         querySelector: () => ({ content: "csrf-in-page" }),
         querySelectorAll: () => [],
-        createElement: () => new Element("created"),
+        createElement: (tagName) => {
+            const element = new Element("");
+            element.tagName = tagName;
+            createdElements.push(element);
+            return element;
+        },
         head: { appendChild(script) {
             requests.push({ script: script.src, integrity: script.integrity });
             queueMicrotask(() => {
@@ -243,7 +258,7 @@ function createHarness(harnessOptions = {}) {
         initError = error;
         if (!harnessOptions.allowInitFailure) throw error;
     }
-    return { elements, indexedDB, indexedDBState: indexedDB.state, diagnostics, initError, windowEvents, documentEvents, requests, opIdFromBody, retryDelays, retryTimers, get entryAttempts() { return entryAttempts; }, get exitAttempts() { return exitAttempts; }, get visitAttempts() { return visitAttempts; } };
+    return { elements, document, createdElements, indexedDB, indexedDBState: indexedDB.state, diagnostics, initError, windowEvents, documentEvents, requests, opIdFromBody, retryDelays, retryTimers, get entryAttempts() { return entryAttempts; }, get exitAttempts() { return exitAttempts; }, get visitAttempts() { return visitAttempts; } };
 }
 
 function response(status, data) {
@@ -255,6 +270,43 @@ async function prepareVisit(ui, project = "Obra de prueba") {
     form.values = { proyecto: project };
     await form.dispatch("submit");
 }
+
+test("una operación rechazada no se reenvía automáticamente", async () => {
+    const denied = {
+        operacion_id: "rejected-operation", tipo: "entrada", trabajador_id: 15,
+        ocurrio_en: "2026-10-23T12:00:00Z", payload: { trabajador_id: 15 }, estado: "necesita_revision",
+    };
+    const ui = createHarness({ seedQueue: [denied] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(ui.entryAttempts, 0);
+    assert.equal(ui.indexedDB.stores.get("queue").get(denied.operacion_id).estado, "necesita_revision");
+});
+
+test("un resultado en vuelo no se reenvía automáticamente al iniciar la página", async () => {
+    const uncertain = {
+        operacion_id: "uncertain-operation", tipo: "entrada", trabajador_id: 15,
+        ocurrio_en: "2026-10-23T12:00:00Z", payload: { trabajador_id: 15 }, estado: "sincronizando",
+    };
+    const ui = createHarness({ seedQueue: [uncertain] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(ui.entryAttempts, 0);
+    assert.equal(ui.indexedDB.stores.get("queue").get(uncertain.operacion_id).estado, "sincronizando");
+});
+
+test("un rechazo CSRF renueva el token y reintenta la búsqueda una sola vez", async () => {
+    const ui = createHarness({ csrfFailureOnce: true, online: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const form = ui.elements.get("manual-id-form");
+    form.values = { identificacion: "12345" };
+    await form.dispatch("submit");
+    const lookups = ui.requests.filter(({ url }) => url === "/api/asistencia/buscar-identificacion");
+    assert.equal(lookups.length, 2);
+    assert.equal(lookups[0].options.headers["X-CSRF-Token"], "csrf-in-page");
+    assert.equal(lookups[1].options.headers["X-CSRF-Token"], "csrf-test");
+    assert.equal(ui.elements.get("worker-name").textContent, "Ana Prueba");
+});
 
 test("búsqueda por cédula, pérdida al registrar y reintento automático conservan el UUID", async () => {
     const ui = createHarness();
@@ -287,6 +339,58 @@ test("búsqueda por cédula, pérdida al registrar y reintento automático conse
     assert.equal(ui.opIdFromBody[1], ui.opIdFromBody[2]);
     assert.match(ui.elements.get("attendance-result").textContent, /confirmada en Supabase/i);
     assert.equal(ui.elements.get("pending-count").textContent, "0");
+});
+
+test("una entrada ya abierta convierte automáticamente la nueva marcación en salida del mismo tramo", async () => {
+    const ui = createHarness({
+        failEntryAttempts: 0,
+        identificationResponse: response(200, {
+            trabajador: { id: 15, nombre: "Ana Prueba", cargo: "Operario" },
+            registros_abiertos: [{ id: 44, cot: "COT-A", proyecto: "Proyecto A", fecha_entrada: "2026-12-01T12:00:00Z" }],
+        }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const projectForm = ui.elements.get("cot-form");
+    projectForm.values = { cot: "COT-B", proyecto: "Proyecto B" };
+    await projectForm.dispatch("submit");
+    const identification = ui.elements.get("manual-id-form");
+    identification.values = { identificacion: "12345" };
+    await identification.dispatch("submit");
+    assert.match(ui.elements.get("project-context-label").textContent, /SALIDA AUTOMÁTICA/);
+    await ui.elements.get("confirm-attendance").dispatch("click");
+    const exit = ui.requests.find(({ url }) => url === "/api/asistencia/salida");
+    assert.ok(exit);
+    assert.equal(JSON.parse(exit.options.body).registro_asistencia_id, 44);
+    assert.equal(ui.entryAttempts, 0);
+});
+
+test("con varias entradas abiertas exige elegir un tramo y envía su ID en la salida", async () => {
+    const ui = createHarness({
+        identificationResponse: response(200, {
+            trabajador: { id: 15, nombre: "Ana Prueba", cargo: "Operario" },
+            registro_abierto: null,
+            registros_abiertos: [
+                { id: 41, fecha_entrada: "2026-10-23T12:00:00Z", cot: "COT-1", proyecto: "Obra A" },
+                { id: 42, fecha_entrada: "2026-10-23T13:00:00Z", cot: "COT-2", proyecto: "Obra B" },
+            ],
+        }),
+        failEntryAttempts: 0,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const form = ui.elements.get("manual-id-form");
+    form.values = { identificacion: "12345" };
+    await form.dispatch("submit");
+    const selector = ui.elements.get("open-attendance-select");
+    assert.equal(selector.hidden, false);
+    assert.equal(selector.children.length, 3);
+    assert.equal(ui.elements.get("confirm-attendance").disabled, true);
+    selector.value = "42";
+    await selector.dispatch("change", { currentTarget: selector });
+    assert.equal(ui.elements.get("confirm-attendance").disabled, false);
+    await ui.elements.get("confirm-attendance").dispatch("click");
+    const exitCall = ui.requests.find(({ url }) => url === "/api/asistencia/salida");
+    assert.ok(exitCall);
+    assert.equal(JSON.parse(exitCall.options.body).registro_asistencia_id, 42);
 });
 
 test("las observaciones del tramo se conservan en la operación offline sin cambiar el UUID", async () => {
@@ -383,7 +487,7 @@ test("confirmación de salida desde búsqueda por identificación completa el tu
         failEntryAttempts: 0,
         identificationResponse: response(200, {
             trabajador: { id: 15, nombre: "Ana Prueba", cargo: "Operario" }, accion: "salida",
-            registro_abierto: { fecha_entrada: "2026-10-23T12:00:00Z", cot: "COT-1", proyecto: "Obra" },
+            registro_abierto: { id: 41, fecha_entrada: "2026-10-23T12:00:00Z", cot: "COT-1", proyecto: "Obra" },
         }),
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -418,6 +522,21 @@ test("los selectores DOM requeridos por JavaScript existen en la plantilla Flask
     const ids = [...block[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     const missing = ids.filter((id) => !template.includes(`id="${id}"`));
     assert.deepEqual(missing, []);
+});
+
+test("el flujo de visitas no incluye ni reconstruye el panel de cierre manual", () => {
+    const script = fs.readFileSync("static/js/asistencia.js", "utf8");
+    const template = fs.readFileSync("templates/coordinador/registro.html", "utf8");
+    const offlineShell = fs.readFileSync("static/offline-shell.html", "utf8");
+    for (const source of [script, template, offlineShell]) {
+        assert.doesNotMatch(source, /VISITAS ABIERTAS|Visitas abiertas|Cerrar una visita|Actualizar visitas|Registrar salida|visit-open-list|refresh-open-visits|open-visits-status/);
+    }
+    const ui = createHarness();
+    assert.equal(ui.initError, null);
+    assert.equal(ui.document.getElementById("visit-open-list"), null);
+    assert.equal(ui.document.getElementById("refresh-open-visits"), null);
+    assert.equal(ui.document.getElementById("open-visits-status"), null);
+    assert.equal(ui.diagnostics.length, 0);
 });
 
 test("las horas de asistencia se presentan en America/Bogota y se identifican como hora Colombia", () => {
@@ -642,3 +761,4 @@ test("lector QR selecciona el operario en visita sin pasar por el flujo de asist
     assert.match(ui.elements.get("visit-worker-confirmation").textContent, /Ana Prueba/);
     assert.equal(ui.requests.some(({ url }) => url === "/api/asistencia/qr"), false);
 });
+

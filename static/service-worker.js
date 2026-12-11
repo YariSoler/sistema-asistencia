@@ -1,6 +1,6 @@
-const CACHE_NAME = "act06-offline-v7";
+const CACHE_NAME = "act06-offline-v11";
 const SHELL_URL = "/static/offline-shell.html";
-const STATIC_ASSETS = [SHELL_URL, "/static/css/style.css", "/static/js/asistencia.js"];
+const STATIC_ASSETS = [SHELL_URL, "/static/css/style.css", "/static/js/asistencia.js", "/static/img/logo-2rr.jpg"];
 const QR_ASSETS = [
     "https://cdnjs.cloudflare.com/ajax/libs/qr-scanner/1.4.2/qr-scanner.umd.min.js",
     "https://cdnjs.cloudflare.com/ajax/libs/qr-scanner/1.4.2/qr-scanner-worker.min.js",
@@ -38,7 +38,7 @@ async function syncOfflineQueue() {
     const csrf = await csrfResponse.json();
     if (!csrfResponse.ok || !csrf.csrf_token) throw new Error("No se pudo validar la sesión para sincronizar.");
     const queue = await queueAction("readonly", (store) => store.getAll());
-    const pending = queue.filter((item) => ["pendiente", "sincronizando", "necesita_revision"].includes(item.estado))
+    const pending = queue.filter((item) => item.estado === "pendiente")
         .sort((a, b) => a.ocurrio_en.localeCompare(b.ocurrio_en));
     for (const item of pending) {
         const endpoint = item.tipo === "visita" ? "/api/visitas-tecnicas" : `/api/asistencia/${item.tipo}`;
@@ -51,7 +51,12 @@ async function syncOfflineQueue() {
             const result = await response.json();
             if (response.ok && result.operacion_id === item.operacion_id && result.registro) {
                 item.estado = "confirmada";
-                item.mensaje = "Confirmada en Supabase.";
+                item.excel_sync_status = result.excel_sync?.status || (item.tipo === "visita" ? "cron_pending" : "pending");
+                item.mensaje = item.tipo === "visita"
+                    ? "Confirmada en Supabase; Excel pendiente del Worker programado."
+                    : (item.excel_sync_status === "verified"
+                        ? "Confirmada en Supabase y verificada en Excel."
+                        : "Confirmada en Supabase; Excel pendiente del Worker del servidor.");
                 item.confirmada_en = new Date().toISOString();
                 await queueAction("readwrite", (store) => store.put(item));
                 continue;

@@ -1,0 +1,39 @@
+{% extends "administrador/base.html" %}
+{% block title %}Planilla{% endblock %}
+{% block content %}
+<section class="planilla-page" aria-labelledby="planilla-title">
+  <header class="page-heading">
+    <p class="eyebrow">Documento oficial · Microsoft 365</p>
+    <h1 id="planilla-title">Planilla {{ anio }}</h1>
+    <p>Abre el libro anual de asistencia en Excel 365. Los permisos corporativos de SharePoint se mantienen.</p>
+  </header>
+
+  <section class="table-card planilla-original-card" aria-labelledby="planilla-original-title">
+    <div class="planilla-mark" aria-hidden="true">▦</div>
+    <div class="planilla-copy">
+      <p class="eyebrow">Libro de asistencia</p>
+      <h2 id="planilla-original-title">Industrias 2RR · {{ anio }}</h2>
+      <p>Consulta y edita las celdas del año. Se conserva la estructura y la leyenda de colores de la planilla.</p>
+    </div>
+    <a class="button button-primary planilla-open" href="{{ spreadsheet_url }}" target="_blank" rel="noopener noreferrer">
+      <span aria-hidden="true">↗</span> Abrir y editar en Excel 365
+    </a>
+    <p class="planilla-note"><span aria-hidden="true">●</span> Se abre el archivo original en SharePoint; los colores de novedades corresponden a su leyenda.</p>
+  </section>
+
+</section>
+<style>
+  .planilla-page { display: grid; gap: 22px; max-width: 1120px; margin: 0 auto; }
+  .planilla-page .page-heading { padding: 8px 2px; }
+  .planilla-page .page-heading h1 { margin: 4px 0 8px; }
+  .planilla-page .page-heading p:last-child { max-width: 700px; color: #5d6b60; line-height: 1.6; }
+  .planilla-original-card { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 20px; padding: clamp(22px, 4vw, 36px); border: 1px solid #dce5d5; border-radius: 18px; background: linear-gradient(135deg, #fff 0%, #f5f8ef 100%); box-shadow: 0 14px 36px rgba(54, 73, 38, .08); }
+  .planilla-mark { display: grid; place-items: center; width: 68px; height: 68px; border-radius: 18px; background: #607437; color: #fff; font-size: 32px; }
+  .planilla-copy h2 { margin: 3px 0 8px; color: #1f2b20; font-size: clamp(20px, 2.3vw, 26px); }
+  .planilla-copy p:last-child { margin: 0; max-width: 650px; color: #5d6b60; line-height: 1.55; }
+  .planilla-open { grid-column: 2; justify-self: start; display: inline-flex; align-items: center; gap: 9px; min-height: 48px; padding-inline: 20px; }
+  .planilla-note { grid-column: 1 / -1; margin: 0; padding-top: 14px; border-top: 1px solid #dce5d5; color: #526250; font-size: 13px; }
+  .planilla-note span { color: #607437; margin-right: 7px; }
+  @media (max-width: 600px) { .planilla-original-card { grid-template-columns: 1fr; justify-items: start; }.planilla-open { grid-column: 1; }.planilla-note { grid-column: 1; } }
+</style>
+{% endblock %}

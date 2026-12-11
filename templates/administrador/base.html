@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Panel administrativo{% endblock %} | Control de Asistencia</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    {% block head_extra %}{% endblock %}
 </head>
 <body class="admin-page">
     <div class="admin-shell">
@@ -19,6 +20,8 @@
                 <a class="{{ 'is-active' if active_page == 'novedades' else '' }}" href="{{ url_for('novedades_admin') }}"><span aria-hidden="true">▤</span> Novedades</a>
                 <a class="{{ 'is-active' if active_page == 'reportes' else '' }}" href="{{ url_for('reportes_admin') }}"><span aria-hidden="true">▧</span> Reportes</a>
                 <a class="{{ 'is-active' if active_page == 'usuarios' else '' }}" href="{{ url_for('usuarios') }}"><span aria-hidden="true">♧</span> Usuarios</a>
+                <a class="{{ 'is-active' if active_page == 'planilla' else '' }}" href="{{ url_for('planilla.pagina') }}"><span aria-hidden="true">▦</span> Planilla</a>
+                <a class="{{ 'is-active' if active_page == 'sync_center' else '' }}" href="{{ url_for('planilla.centro_sincronizacion') }}"><span aria-hidden="true">↻</span> Centro de sincronización</a>
             </nav>
             <form class="admin-sidebar-logout" action="{{ url_for('cerrar_sesion') }}" method="post">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -43,3 +46,6 @@
     </div>
 </body>
 </html>
+
+
+

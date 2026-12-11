@@ -8,13 +8,16 @@ import hmac
 import hashlib
 import json
 import csv
+from urllib.parse import urlsplit
 from datetime import datetime, date, time, timedelta, timezone
+from time import perf_counter
 from copy import deepcopy
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 import io
 import base64
 import qrcode
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import (
     Flask,
@@ -27,6 +30,7 @@ from flask import (
     jsonify,
     abort,
     Response,
+    g,
 )
 from dotenv import load_dotenv
 from supabase import create_client
@@ -39,11 +43,38 @@ from supabase import create_client
 load_dotenv()
 
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+
+
+def _bypass_proxy_for_supabase(url):
+    """Keep Supabase reachable without changing proxy use for other services.
+
+    Some managed runtimes inject a nonfunctional proxy. The Supabase endpoint
+    is reachable directly in this deployment, so add only its hostname to the
+    standard proxy bypass lists and preserve all other proxy settings.
+    """
+    hostname = urlsplit(url).hostname
+    if not hostname:
+        return
+
+    for variable in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(variable, "")
+        entries = [
+            entry.strip()
+            for entry in current.split(",")
+            if entry.strip() and entry.strip() != ":"
+        ]
+        if not any(entry.lower() == hostname.lower() for entry in entries):
+            entries.append(hostname)
+        os.environ[variable] = ",".join(entries)
+
+
+_bypass_proxy_for_supabase(SUPABASE_URL)
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 SUPABASE_SERVICE_ROLE_KEY = (
     os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
 ).strip()
 FLASK_SECRET_KEY = (os.getenv("FLASK_SECRET_KEY") or "").strip()
+COORDINADOR_CODIGO_ASISTENCIA = "GR"
 
 if not all((
     SUPABASE_URL,
@@ -97,6 +128,32 @@ def proteger_solicitudes_con_csrf():
     if request.path.startswith("/api/") or request.is_json:
         return jsonify(error="La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo."), 400
     abort(400, description="La solicitud no tiene un token CSRF válido. Recarga la página e inténtalo de nuevo.")
+
+
+def iniciar_medicion_asistencia():
+    g.asistencia_started_at = perf_counter()
+    g.asistencia_last_stage_at = g.asistencia_started_at
+    g.asistencia_stage_durations = []
+
+
+def marcar_etapa_asistencia(nombre):
+    now = perf_counter()
+    previous = getattr(g, "asistencia_last_stage_at", now)
+    g.asistencia_stage_durations.append((nombre, max(0.0, (now - previous) * 1000)))
+    g.asistencia_last_stage_at = now
+
+
+@app.after_request
+def incluir_tiempos_de_asistencia(response):
+    started = getattr(g, "asistencia_started_at", None)
+    if started is None:
+        return response
+    timings = list(getattr(g, "asistencia_stage_durations", []))
+    timings.append(("flask_total", max(0.0, (perf_counter() - started) * 1000)))
+    response.headers["Server-Timing"] = ", ".join(
+        f"{name};dur={duration:.2f}" for name, duration in timings
+    )
+    return response
 
 
 # =========================================================
@@ -232,6 +289,119 @@ def auth_admin_headers():
     }
 
 
+def sincronizar_operacion_excel(operacion_id):
+    """Pide al Worker desplegado procesar una sola operación ya guardada.
+
+    Supabase/Outbox sigue siendo la fuente de verdad. Un fallo del Worker no
+    revierte una asistencia confirmada; Cron conserva la recuperación normal.
+    """
+    if app.testing:
+        return {"status": "skipped", "reason": "application_test_client"}
+    if not isinstance(operacion_id, str) or not re.fullmatch(
+        r"[0-9a-fA-F-]{36}", operacion_id
+    ):
+        return {"status": "pending", "reason": "operation_id_unavailable"}
+
+    # Excel/Graph is deliberately kept off the attendance request path. The
+    # database transaction has already committed the source event and Outbox;
+    # this short-lived dispatcher only nudges the existing Worker. The existing
+    # Cron remains the durable fallback if this process exits or the network is
+    # unavailable.
+    _excel_dispatcher.submit(_dispatch_excel_worker, operacion_id.lower())
+    return {"status": "queued", "operation_id": operacion_id.lower()}
+
+
+_excel_dispatcher = ThreadPoolExecutor(max_workers=4, thread_name_prefix="excel-outbox")
+
+
+def _dispatch_excel_worker(operacion_id):
+    try:
+        response = requests.post(
+            f"{SUPABASE_URL}/functions/v1/sheets-worker",
+            headers=auth_admin_headers(),
+            json={"mode": "process_operation", "operation_id": operacion_id},
+            timeout=(5, 90),
+        )
+    except requests.RequestException as exc:
+        app.logger.info(
+            "Excel dispatch deferred for operation %s (%s); existing Cron will retry.",
+            operacion_id,
+            type(exc).__name__,
+        )
+        return
+
+    try:
+        result = response.json()
+    except ValueError:
+        result = {}
+    worker_status = result.get("status") if isinstance(result, dict) else None
+    returned_id = result.get("operation_id") if isinstance(result, dict) else None
+    if (
+        response.ok
+        and worker_status == "completed"
+        and returned_id == operacion_id.lower()
+        and result.get("processed") == 1
+    ):
+        return
+
+    # Una solicitud HTTP puede perderse después de que el Worker terminó.
+    # Si el UUID ya no es reclamable, confirma los dos estados persistidos antes
+    # de informar pendiente; nunca vuelve a reclamar ni repite la escritura.
+    if (
+        response.ok
+        and worker_status == "not_claimable"
+        and returned_id == operacion_id.lower()
+    ):
+        try:
+            outbox_response = requests.get(
+                f"{SUPABASE_URL}/rest/v1/act06_sheets_outbox",
+                headers=auth_admin_headers(),
+                params={
+                    "select": "operacion_id,estado",
+                    "operacion_id": f"eq.{operacion_id.lower()}",
+                    "limit": "2",
+                },
+                timeout=(5, 10),
+            )
+            control_response = requests.get(
+                f"{SUPABASE_URL}/rest/v1/sheets_sync_control",
+                headers=auth_admin_headers(),
+                params={
+                    "select": "operacion_id,estado_control",
+                    "operacion_id": f"eq.{operacion_id.lower()}",
+                    "limit": "2",
+                },
+                timeout=(5, 10),
+            )
+            outbox_rows = outbox_response.json() if outbox_response.ok else []
+            control_rows = control_response.json() if control_response.ok else []
+            if (
+                isinstance(outbox_rows, list)
+                and len(outbox_rows) == 1
+                and outbox_rows[0].get("operacion_id", "").lower() == operacion_id.lower()
+                and outbox_rows[0].get("estado") == "sincronizado"
+                and isinstance(control_rows, list)
+                and len(control_rows) == 1
+                and control_rows[0].get("operacion_id", "").lower() == operacion_id.lower()
+                and control_rows[0].get("estado_control") == "verificada"
+            ):
+                return
+        except (requests.RequestException, ValueError, AttributeError):
+            # La prueba de estado falló: se mantiene pendiente y se deja que Cron recupere.
+            pass
+
+    safe_reason = (
+        f"worker_{worker_status}"
+        if isinstance(worker_status, str) and re.fullmatch(r"[a-z_]{1,40}", worker_status)
+        else f"worker_http_{response.status_code}"
+    )
+    app.logger.info(
+        "Operation %s remains in the persistent Outbox for Cron retry (%s).",
+        operacion_id,
+        safe_reason,
+    )
+
+
 def crear_cuenta_auth(correo, contrasena):
     """Crea una cuenta en Supabase Auth sin exponer la clave privilegiada."""
     try:
@@ -308,6 +478,47 @@ def validar_datos_persona(persona_id=None):
         "estado": estado,
     }, None
 
+
+def persona_existente_corresponde_al_reenvio(datos, correo=None):
+    """Recognize a safely repeated create request without duplicating data."""
+    try:
+        personas = (
+            supabase.table("trabajadores")
+            .select("id,identificacion,nombre,cargo,perfil,estado,auth_user_id")
+            .eq("identificacion", datos["identificacion"])
+            .limit(2)
+            .execute()
+        ).data or []
+    except Exception:
+        app.logger.exception("No se pudo verificar si el alta ya se había guardado.")
+        return False
+    if len(personas) != 1:
+        return False
+    person = personas[0]
+    norm = lambda value: " ".join(str(value or "").split()).casefold()
+    if any(norm(person.get(key)) != norm(datos.get(key)) for key in (
+        "identificacion", "nombre", "cargo", "perfil", "estado",
+    )):
+        return False
+    if datos.get("perfil") not in ("coordinador", "administrador"):
+        return not person.get("auth_user_id")
+    user_id = person.get("auth_user_id")
+    if not user_id or not correo:
+        return False
+    try:
+        response = requests.get(
+            f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}",
+            headers=auth_admin_headers(), timeout=20,
+        )
+        if response.status_code != 200:
+            app.logger.warning("No se pudo validar la cuenta Auth existente (HTTP %s).", response.status_code)
+            return False
+        auth_user = response.json()
+    except (requests.RequestException, ValueError):
+        app.logger.exception("No se pudo validar el correo de la cuenta Auth existente.")
+        return False
+    return norm(auth_user.get("email")) == norm(correo)
+
 def requiere_perfil(*perfiles_requeridos):
     """Comprueba en Supabase que la sesión siga activa y autorizada."""
 
@@ -316,13 +527,21 @@ def requiere_perfil(*perfiles_requeridos):
 
     try:
         perfiles = consultar_perfil(session["usuario_id"])
-    except Exception:
-        app.logger.exception("No fue posible verificar el perfil de la sesión.")
-        session.clear()
-        flash("No fue posible verificar tu acceso. Inicia sesión de nuevo.")
+    except Exception as exc:
+        # A temporary Supabase/network failure is not proof that the session is
+        # invalid. Keep the session and return a retryable response to API calls.
+        app.logger.warning("Profile validation unavailable (%s)", type(exc).__name__)
+        if request.path.startswith("/api/planilla/"):
+            return jsonify(
+                error="No se pudo validar el acceso con Supabase. Actualiza de nuevo en unos momentos."
+            ), 503
+        flash("No se pudo validar el acceso con Supabase. Inténtalo de nuevo en unos momentos.")
         return redirect(url_for("login"))
 
     if len(perfiles) != 1:
+        if request.path.startswith("/api/planilla/"):
+            session.clear()
+            return jsonify(error="La cuenta no tiene un perfil único y activo asociado."), 403
         session.clear()
         flash("La cuenta ya no tiene un registro de trabajador válido.")
         return redirect(url_for("login"))
@@ -331,6 +550,9 @@ def requiere_perfil(*perfiles_requeridos):
     perfil_real = (persona.get("perfil") or "").strip().lower()
     estado_real = (persona.get("estado") or "").strip().lower()
     if estado_real != "activo" or perfil_real not in ("administrador", "coordinador"):
+        if request.path.startswith("/api/planilla/"):
+            session.clear()
+            return jsonify(error="La cuenta está inactiva o no tiene un perfil de acceso válido."), 403
         session.clear()
         flash("Tu cuenta está inactiva o ya no tiene un perfil de acceso.")
         return redirect(url_for("login"))
@@ -366,9 +588,16 @@ def verificar_coordinador_api():
     try:
         perfiles = consultar_perfil(session["usuario_id"])
     except Exception as exc:
-        app.logger.warning("Fallo verificando sesión de API (%s).", type(exc).__name__)
-        session.clear()
-        return None, (jsonify(error="No fue posible verificar la sesión."), 503)
+        sqlstate, detalle = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "Fallo verificando perfil de sesión; tipo=%s SQLSTATE=%s detalle=%r",
+            type(exc).__name__, sqlstate, detalle,
+        )
+        # Un fallo temporal del servicio no demuestra que la sesión sea inválida.
+        return None, (jsonify(
+            error="No fue posible verificar la sesión por un problema temporal del servicio.",
+            codigo=sqlstate if sqlstate != "sin_sqlstate" else None,
+        ), 503)
 
     if len(perfiles) != 1:
         session.clear()
@@ -416,8 +645,8 @@ def persona_por_qr(valor_qr, permitir_inactivo=False):
     return persona, None
 
 
-def persona_por_id_asistencia(valor_id, permitir_inactivo=False):
-    """Resuelve un ID ya seleccionado en el servidor; no autentica al usuario."""
+def persona_por_id_asistencia(valor_id, permitir_inactivo=False, coordinador_id=None):
+    """Resuelve un participante; un coordinador autenticado puede marcar a cualquier coordinador activo."""
     try:
         persona_id = int(valor_id)
         if persona_id <= 0:
@@ -440,16 +669,19 @@ def persona_por_id_asistencia(valor_id, permitir_inactivo=False):
     if len(respuesta.data) > 1:
         return None, (jsonify(error="El identificador interno no es único."), 409)
     persona = respuesta.data[0]
-    if (persona.get("perfil") or "").strip().lower() != "trabajador":
-        return None, (jsonify(error="La búsqueda por identificación solo admite trabajadores operativos."), 409)
+    perfil = (persona.get("perfil") or "").strip().lower()
+    coordinador_autenticado = coordinador_id is not None
+    perfil_admitido = perfil == "trabajador" or (perfil == "coordinador" and coordinador_autenticado)
+    if not perfil_admitido:
+        return None, (jsonify(error="La búsqueda por identificación solo admite personal operativo."), 409)
     if not permitir_inactivo and (persona.get("estado") or "").strip().lower() != "activo":
         return None, (jsonify(error="El trabajador está inactivo."), 409)
     return persona, None
 
 
-def resolver_persona_asistencia(datos, permitir_inactivo=False):
+def resolver_persona_asistencia(datos, permitir_inactivo=False, coordinador_id=None):
     if "trabajador_id" in datos:
-        return persona_por_id_asistencia(datos.get("trabajador_id"), permitir_inactivo)
+        return persona_por_id_asistencia(datos.get("trabajador_id"), permitir_inactivo, coordinador_id)
     return persona_por_qr(datos.get("qr"), permitir_inactivo)
 
 
@@ -465,7 +697,10 @@ def lista_paginada(query, tamano=1000):
         inicio += tamano
 
 
-def validar_evento_offline(datos, tipo, coordinador_id, persona_id=None, cot=None, proyecto=None):
+def validar_evento_offline(
+    datos, tipo, coordinador_id, persona_id=None, cot=None, proyecto=None,
+    registro_asistencia_id=None,
+):
     """Valida/normaliza el evento y calcula un hash estable del cuerpo autorizado."""
     try:
         operacion_id = str(uuid.UUID(str(datos.get("operacion_id", ""))))
@@ -475,6 +710,23 @@ def validar_evento_offline(datos, tipo, coordinador_id, persona_id=None, cot=Non
         ocurrio = ocurrio.astimezone(timezone.utc)
     except (TypeError, ValueError, AttributeError):
         return None, (jsonify(error="La operación necesita un UUID y una fecha con zona horaria válidos."), 400)
+
+    if registro_asistencia_id is None and tipo == "salida":
+        raw_record_id = datos.get("registro_asistencia_id")
+        if raw_record_id is not None:
+            try:
+                registro_asistencia_id = int(raw_record_id)
+            except (TypeError, ValueError):
+                return None, (jsonify(error="El tramo seleccionado no es válido."), 400)
+    if registro_asistencia_id is not None:
+        if tipo != "salida" or isinstance(registro_asistencia_id, bool):
+            return None, (jsonify(error="El ID de asistencia solo es válido para una salida."), 400)
+        try:
+            registro_asistencia_id = int(registro_asistencia_id)
+        except (TypeError, ValueError):
+            return None, (jsonify(error="El tramo seleccionado no es válido."), 400)
+        if registro_asistencia_id <= 0:
+            return None, (jsonify(error="El tramo seleccionado no es válido."), 400)
 
     estado_ubicacion = datos.get("ubicacion_estado")
     latitud = longitud = precision = None
@@ -514,6 +766,9 @@ def validar_evento_offline(datos, tipo, coordinador_id, persona_id=None, cot=Non
     if nota:
         # Preserve the hash of queued offline operations that have no note.
         canonico["observaciones"] = nota
+    if registro_asistencia_id is not None:
+        # Old queued operations without this field retain their original hash.
+        canonico["registro_asistencia_id"] = registro_asistencia_id
     payload_hash = hashlib.sha256(
         json.dumps(canonico, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -526,6 +781,7 @@ def validar_evento_offline(datos, tipo, coordinador_id, persona_id=None, cot=Non
         "ubicacion_obtenida": estado_ubicacion == "obtenida",
         "observaciones": nota or None,
         "payload_hash": payload_hash,
+        "registro_asistencia_id": registro_asistencia_id,
     }, None
 
 
@@ -610,21 +866,77 @@ def login():
             timeout=15,
         )
 
-    except requests.RequestException:
-        app.logger.exception(
-            "No fue posible conectar con Supabase Auth."
+    except requests.exceptions.ProxyError:
+        # Do not log exception text: a proxy URL can contain credentials.
+        app.logger.error("Supabase Auth connection failed (ProxyError).")
+        flash(
+            "El servidor local no pudo conectarse a Supabase mediante el "
+            "proxy configurado. Revisa o restablece el proxy autorizado y "
+            "reinicia Flask. No es un error de contraseña."
         )
-        flash("No fue posible conectar con el servicio de autenticación.")
+        return redirect(url_for("login"))
+
+    except requests.exceptions.Timeout:
+        app.logger.error("Supabase Auth connection failed (Timeout).")
+        flash(
+            "Supabase tardó demasiado en responder. Inténtalo de nuevo; "
+            "si persiste, revisa la conexión del servidor."
+        )
+        return redirect(url_for("login"))
+
+    except requests.exceptions.SSLError:
+        app.logger.error("Supabase Auth connection failed (SSLError).")
+        flash(
+            "No se pudo validar la conexión segura con Supabase. "
+            "Revisa la configuración TLS del servidor."
+        )
+        return redirect(url_for("login"))
+
+    except requests.exceptions.ConnectionError:
+        app.logger.error("Supabase Auth connection failed (ConnectionError).")
+        flash(
+            "El servidor local no pudo abrir conexión con Supabase. "
+            "Revisa la salida HTTPS del servidor. No es un error de contraseña."
+        )
+        return redirect(url_for("login"))
+
+    except requests.RequestException as error:
+        # Log only the exception class; the message may contain secrets.
+        app.logger.error(
+            "Supabase Auth request failed (%s).", type(error).__name__
+        )
+        flash("No se pudo completar la solicitud a Supabase Auth.")
         return redirect(url_for("login"))
 
     if respuesta.status_code != 200:
-        # El proveedor puede incluir datos sensibles en el cuerpo de error.
-        app.logger.warning("Error de autenticación Supabase (HTTP %s).", respuesta.status_code)
-
-        flash(
-            "No se pudo iniciar sesión. "
-            "Revisa las credenciales y la confirmación del correo."
+        # Never log or display the provider's raw body.
+        try:
+            cuerpo_error = respuesta.json()
+        except (ValueError, TypeError):
+            cuerpo_error = {}
+        codigo_error = (
+            cuerpo_error.get("error_code")
+            if isinstance(cuerpo_error, dict)
+            else None
         )
+        app.logger.warning(
+            "Supabase Auth rejected login (HTTP %s, code=%s).",
+            respuesta.status_code,
+            codigo_error if isinstance(codigo_error, str) else "unclassified",
+        )
+
+        if codigo_error == "invalid_credentials":
+            flash("El correo o la contraseña no son correctos.")
+        elif codigo_error == "email_not_confirmed":
+            flash("La cuenta todavía no tiene el correo confirmado.")
+        elif respuesta.status_code == 429:
+            flash("Se alcanzó el límite de intentos. Espera un momento y vuelve a probar.")
+        elif respuesta.status_code >= 500:
+            flash("El servicio de autenticación de Supabase no está disponible. Inténtalo más tarde.")
+        elif respuesta.status_code in (401, 403):
+            flash("Supabase rechazó la configuración de autenticación. El administrador debe revisar la clave pública del proyecto.")
+        else:
+            flash("Supabase rechazó la solicitud de inicio de sesión. Revisa la configuración de Auth.")
         return redirect(url_for("login"))
 
     # PASO 2: obtener la identidad autenticada.
@@ -1039,11 +1351,11 @@ def validar_datos_novedad(datos):
 
     cot = (datos.get("cot") or "").strip()
     proyecto = (datos.get("proyecto") or "").strip()
-    motivo = (datos.get("motivo") or "").strip()
+    motivo = datos.get("motivo") if isinstance(datos.get("motivo"), str) else ""
     observaciones = (datos.get("observaciones") or "").strip()
     if len(cot) > 200 or len(proyecto) > 300:
         return None, "El COT no puede superar 200 caracteres y el proyecto 300."
-    if not motivo or len(motivo) > 1000:
+    if not motivo.strip() or len(motivo) > 1000:
         return None, "El motivo es obligatorio y no puede superar 1000 caracteres."
     if len(observaciones) > 2000:
         return None, "Las observaciones no pueden superar 2000 caracteres."
@@ -1061,21 +1373,32 @@ def validar_datos_novedad(datos):
     }, None
 
 
-def clave_dedupe_novedad(datos):
-    canonico = json.dumps(datos, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonico.encode("utf-8")).hexdigest()
+def clave_dedupe_novedad(datos, idempotency_key=None):
+    """Deduplicate only retries of one form submission, never equal content.
+
+    Distinct legitimate novelties may have identical fields. The stable key
+    comes from the rendered form and is retained when a failed POST is shown
+    again, so a network retry of that same submission remains idempotent.
+    """
+    key = str(idempotency_key or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", key):
+        key = uuid.uuid4().hex
+    return hashlib.sha256(f"novedad:{key}".encode("ascii")).hexdigest()
 
 
 def renderizar_novedades(filtros=None, form_data=None):
     filtros = filtros or {}
+    form_data = dict(form_data or {})
+    form_data.setdefault("idempotency_key", uuid.uuid4().hex)
     trabajadores = []
     novedades = []
     errores = []
     try:
         trabajadores = lista_paginada(
             supabase.table("trabajadores")
-            .select("id,nombre,cargo,estado,perfil")
-            .eq("perfil", "trabajador")
+            .select("id,nombre,identificacion,cargo,estado,perfil")
+            .in_("perfil", ["trabajador", "coordinador"])
+            .eq("estado", "activo")
             .order("nombre")
         )
     except Exception as exc:
@@ -1132,42 +1455,67 @@ def novedades_admin():
         return acceso
 
     if request.method == "POST":
+        json_request = request.accept_mimetypes.best == "application/json"
+
+        def reject_novelty(message, status=400, retryable=False):
+            if json_request:
+                return jsonify(error=message, retryable=retryable), status
+            flash(message, "error")
+            return renderizar_novedades(form_data=request.form)
+
         datos, error = validar_datos_novedad(request.form)
         if error:
-            flash(error, "error")
-            return renderizar_novedades(form_data=request.form)
+            return reject_novelty(error)
 
         try:
             trabajador = (
                 supabase.table("trabajadores")
-                .select("id,perfil")
+                .select("id,perfil,estado")
                 .eq("id", datos["trabajador_id"])
-                .limit(1)
+                .in_("perfil", ["trabajador", "coordinador"])
+                .eq("estado", "activo")
+                .limit(2)
                 .execute().data
             )
         except Exception as exc:
             app.logger.warning("No se pudo validar persona al crear novedad (%s).", type(exc).__name__)
-            flash("No fue posible validar el trabajador. La novedad no se envió.", "error")
-            return renderizar_novedades(form_data=request.form)
-        if not trabajador or (trabajador[0].get("perfil") or "").lower() != "trabajador":
-            flash("El registro seleccionado no corresponde a un trabajador.", "error")
-            return renderizar_novedades(form_data=request.form)
+            return reject_novelty(
+                "Supabase no está disponible. La novedad quedó pendiente en este dispositivo y se enviará automáticamente al volver la conexión.",
+                503,
+                retryable=True,
+            )
+        if len(trabajador or []) != 1:
+            return reject_novelty("La persona seleccionada no corresponde a un trabajador o coordinador activo único. No se creó la novedad.", 409)
 
         datos["responsable_id"] = session.get("trabajador_id")
-        datos["dedupe_key"] = clave_dedupe_novedad(datos)
+        datos["dedupe_key"] = clave_dedupe_novedad(
+            datos, request.form.get("idempotency_key")
+        )
         try:
             respuesta = supabase.table("novedades").insert(datos).select("id").execute()
             if not respuesta.data:
-                flash("El servidor no confirmó la creación. Verifica la lista antes de volver a enviar.", "error")
-                return renderizar_novedades(form_data=request.form)
+                return reject_novelty(
+                    "Supabase no confirmó la creación. La novedad queda pendiente y se verificará automáticamente.",
+                    503,
+                    retryable=True,
+                )
         except Exception as exc:
             codigo, mensaje = diagnostico_error_supabase(exc)
             if codigo == "23505" or "novedades_dedupe_key" in mensaje:
-                flash("Ya existe una novedad con los mismos datos. Revisa la lista antes de crear otra.", "error")
+                if json_request:
+                    return jsonify(status="already_received"), 200
+                flash("Este mismo envío ya fue recibido.", "success")
             else:
                 app.logger.warning("No se pudo guardar novedad; tipo=%s código=%s.", type(exc).__name__, codigo)
-                flash("No se pudo guardar la novedad. No se confirmó el registro; verifica Supabase antes de reintentar.", "error")
-            return renderizar_novedades(form_data=request.form)
+                return reject_novelty(
+                    "Supabase no está disponible. La novedad quedó pendiente en este dispositivo y se enviará automáticamente al volver la conexión.",
+                    503,
+                    retryable=True,
+                )
+            if not json_request:
+                return redirect(url_for("novedades_admin"))
+        if json_request:
+            return jsonify(status="saved"), 201
         flash("Novedad registrada correctamente.", "success")
         return redirect(url_for("novedades_admin"))
 
@@ -1413,29 +1761,30 @@ def consultar_qr_asistencia():
         return error
 
     perfil_persona = (persona.get("perfil") or "").strip().lower()
-    if perfil_persona == "coordinador" and persona.get("id") != coordinador.get("id"):
-        return jsonify(error="Un coordinador solo puede registrar su propia asistencia con su QR."), 403
 
     try:
-        abiertos = (
+        abiertos = lista_paginada(
             supabase.table("registros_asistencia")
-            .select("id, cot, proyecto, fecha_entrada")
+            .select("id, cot, proyecto, fecha_entrada, fecha_salida")
             .eq("trabajador_id", persona["id"])
             .is_("fecha_salida", "null")
-            .limit(1)
-            .execute()
-        ).data
+            .order("fecha_entrada")
+        )
     except Exception as exc:
         app.logger.warning("No se pudo consultar el turno abierto (%s).", type(exc).__name__)
         return jsonify(error="No se pudo consultar asistencia. Revisa la conexión e inténtalo de nuevo."), 503
 
-    abierto = abiertos[0] if abiertos else None
-    if (persona.get("estado") or "").strip().lower() != "activo" and not abierto:
+    if (persona.get("estado") or "").strip().lower() != "activo" and not abiertos:
         return jsonify(error="El trabajador está inactivo y no tiene una entrada abierta."), 409
     return jsonify(
-        trabajador={"id": persona["id"], "nombre": persona["nombre"], "cargo": persona["cargo"], "perfil": perfil_persona},
-        accion="salida" if abierto else "entrada",
-        registro_abierto=abierto,
+        trabajador={
+            "id": persona["id"], "nombre": persona["nombre"],
+            "cargo": persona["cargo"], "perfil": perfil_persona,
+            "codigo": COORDINADOR_CODIGO_ASISTENCIA if perfil_persona == "coordinador" else None,
+        },
+        accion="salida" if abiertos else "entrada",
+        registro_abierto=abiertos[0] if len(abiertos) == 1 else None,
+        registros_abiertos=abiertos,
     )
 
 
@@ -1451,7 +1800,7 @@ def obtener_csrf_asistencia():
 
 @app.route("/api/asistencia/buscar-identificacion", methods=["POST"])
 def buscar_trabajador_por_identificacion():
-    _, error = verificar_coordinador_api()
+    coordinador, error = verificar_coordinador_api()
     if error:
         return error
     datos = request.get_json(silent=True)
@@ -1472,34 +1821,49 @@ def buscar_trabajador_por_identificacion():
             .execute()
         )
     except Exception as exc:
-        app.logger.warning("Falló la búsqueda por identificación (%s).", type(exc).__name__)
-        return jsonify(error="No fue posible buscar el trabajador ahora."), 503
+        sqlstate, detalle = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "Falló la consulta del directorio por identificación; tipo=%s SQLSTATE=%s detalle=%r",
+            type(exc).__name__, sqlstate, detalle,
+        )
+        return jsonify(
+            error="No fue posible buscar el trabajador ahora.",
+            codigo=sqlstate if sqlstate != "sin_sqlstate" else None,
+        ), 503
     if not resultado.data:
         return jsonify(error="No se encontró un trabajador con esa identificación."), 404
     if len(resultado.data) != 1:
         return jsonify(error="La identificación no es única. Solicita revisión al administrador."), 409
     persona = resultado.data[0]
-    if (persona.get("perfil") or "").strip().lower() != "trabajador":
-        return jsonify(error="La identificación no corresponde a un trabajador operativo."), 409
-    if (persona.get("estado") or "").strip().lower() != "activo":
-        return jsonify(error="El trabajador está inactivo y no puede iniciar una entrada."), 409
+    perfil = (persona.get("perfil") or "").strip().lower()
+    if perfil not in ("trabajador", "coordinador"):
+        return jsonify(error="La identificación no corresponde a personal operativo."), 409
     try:
-        abiertos = (
+        abiertos = lista_paginada(
             supabase.table("registros_asistencia")
-            .select("id, cot, proyecto, fecha_entrada")
+            .select("id, cot, proyecto, fecha_entrada, fecha_salida")
             .eq("trabajador_id", persona["id"])
             .is_("fecha_salida", "null")
-            .limit(1)
-            .execute()
-        ).data
+            .order("fecha_entrada")
+        )
     except Exception as exc:
-        app.logger.warning("Falló la consulta del turno durante búsqueda (%s).", type(exc).__name__)
-        return jsonify(error="No fue posible consultar el turno del trabajador."), 503
+        sqlstate, detalle = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "Falló la consulta del turno durante búsqueda; tipo=%s SQLSTATE=%s detalle=%r",
+            type(exc).__name__, sqlstate, detalle,
+        )
+        return jsonify(
+            error="No fue posible consultar el turno del trabajador.",
+            codigo=sqlstate if sqlstate != "sin_sqlstate" else None,
+        ), 503
+    if (persona.get("estado") or "").strip().lower() != "activo" and not abiertos:
+        return jsonify(error="El trabajador está inactivo y no tiene una entrada abierta para cerrar."), 409
     # No retorna la cédula ni datos de Auth; la búsqueda no da acceso al sistema.
     return jsonify(
-        trabajador={"id": persona["id"], "nombre": persona["nombre"], "cargo": persona.get("cargo")},
+        trabajador={"id": persona["id"], "nombre": persona["nombre"], "cargo": persona.get("cargo"), "perfil": perfil},
         accion="salida" if abiertos else "entrada",
-        registro_abierto=abiertos[0] if abiertos else None,
+        registro_abierto=abiertos[0] if len(abiertos) == 1 else None,
+        registros_abiertos=abiertos,
     )
 
 
@@ -1508,19 +1872,23 @@ def descargar_directorio_offline():
     coordinador, error = verificar_coordinador_api()
     if error:
         return error
+    etapa = "trabajadores_activos"
     try:
         personas = lista_paginada(
             supabase.table("trabajadores")
             .select("id, identificacion, nombre, cargo, perfil, estado, qr")
-            .eq("perfil", "trabajador")
+            .in_("perfil", ["trabajador", "coordinador"])
             .eq("estado", "activo")
             .order("id")
         )
+        etapa = "entradas_abiertas"
         abiertos = lista_paginada(
             supabase.table("registros_asistencia")
-            .select("trabajador_id, cot, proyecto, fecha_entrada")
+            .select("id, trabajador_id, cot, proyecto, fecha_entrada")
             .is_("fecha_salida", "null")
+            .order("fecha_entrada")
         )
+        etapa = "perfil_coordinador"
         cuenta_coordinador = (
             supabase.table("trabajadores")
             .select("id, nombre, qr, perfil, estado")
@@ -1530,9 +1898,19 @@ def descargar_directorio_offline():
             .data
         )
     except Exception as exc:
-        app.logger.warning("Falló la descarga de directorio de campo (%s).", type(exc).__name__)
-        return jsonify(error="No se pudo actualizar el directorio offline."), 503
-    abiertos_por_persona = {fila["trabajador_id"]: fila for fila in abiertos}
+        sqlstate, detalle = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "Falló la descarga de directorio de campo; etapa=%s tipo=%s SQLSTATE=%s detalle=%r",
+            etapa, type(exc).__name__, sqlstate, detalle,
+        )
+        return jsonify(
+            error="No se pudo actualizar el directorio offline.",
+            etapa=etapa,
+            codigo=sqlstate if sqlstate != "sin_sqlstate" else None,
+        ), 503
+    abiertos_por_persona = {}
+    for fila in abiertos:
+        abiertos_por_persona.setdefault(fila["trabajador_id"], []).append(fila)
     directorio = []
     for persona in personas:
         # No se descarga correo, auth_user_id, dirección ni otra información.
@@ -1542,16 +1920,24 @@ def descargar_directorio_offline():
             "nombre": persona.get("nombre"),
             "cargo": persona.get("cargo"),
             "qr": persona.get("qr"),
-            "registro_abierto": abiertos_por_persona.get(persona["id"]),
+            "perfil": persona.get("perfil"),
+            "registros_abiertos": abiertos_por_persona.get(persona["id"], []),
+            "registro_abierto": (abiertos_por_persona.get(persona["id"]) or [None])[0]
+                if len(abiertos_por_persona.get(persona["id"], [])) == 1 else None,
+            "registro_abierto_ambiguo": len(abiertos_por_persona.get(persona["id"], [])) > 1,
         })
     coordinador_local = cuenta_coordinador[0] if cuenta_coordinador else {}
-    coordinador_local["registro_abierto"] = abiertos_por_persona.get(coordinador_local.get("id"))
+    coordinador_abiertos = abiertos_por_persona.get(coordinador_local.get("id"), [])
+    coordinador_local["registro_abierto"] = coordinador_abiertos[0] if len(coordinador_abiertos) == 1 else None
+    coordinador_local["registro_abierto_ambiguo"] = len(coordinador_abiertos) > 1
     response = jsonify(
         actualizado_en=datetime.now(timezone.utc).isoformat(),
         trabajadores=directorio,
         coordinador={
             "id": coordinador_local.get("id"), "nombre": coordinador_local.get("nombre"),
-            "qr": coordinador_local.get("qr"), "registro_abierto": coordinador_local.get("registro_abierto"),
+            "qr": coordinador_local.get("qr"), "codigo": COORDINADOR_CODIGO_ASISTENCIA,
+            "registro_abierto": coordinador_local.get("registro_abierto"),
+            "registros_abiertos": coordinador_abiertos,
         },
     )
     response.headers["Cache-Control"] = "no-store"
@@ -1560,19 +1946,19 @@ def descargar_directorio_offline():
 
 @app.route("/api/asistencia/entrada", methods=["POST"])
 def registrar_entrada_asistencia():
+    iniciar_medicion_asistencia()
     coordinador, error = verificar_coordinador_api()
+    marcar_etapa_asistencia("autorizacion")
     if error:
         return error
 
     datos = request.get_json(silent=True)
     if not isinstance(datos, dict):
         return jsonify(error="El cuerpo de la solicitud debe ser un objeto JSON válido."), 400
-    persona, error = resolver_persona_asistencia(datos)
+    persona, error = resolver_persona_asistencia(datos, coordinador_id=coordinador["id"])
+    marcar_etapa_asistencia("consulta_trabajador")
     if error:
         return error
-    if persona.get("perfil") == "coordinador" and persona.get("id") != coordinador.get("id"):
-        return jsonify(error="Un coordinador solo puede registrar su propia asistencia con su QR."), 403
-
     cot = datos.get("cot")
     proyecto = datos.get("proyecto")
     if not isinstance(cot, str) or not cot.strip() or not isinstance(proyecto, str) or not proyecto.strip():
@@ -1581,6 +1967,7 @@ def registrar_entrada_asistencia():
     evento, error = validar_evento_offline(
         datos, "entrada", coordinador["id"], persona["id"], cot, proyecto
     )
+    marcar_etapa_asistencia("validacion")
     if error:
         return error
 
@@ -1605,12 +1992,20 @@ def registrar_entrada_asistencia():
             # Conserva compatibilidad con el RPC offline vigente si la nota está vacía.
             funcion = "registrar_entrada_asistencia_offline"
         respuesta = supabase.rpc(funcion, argumentos).execute()
+        marcar_etapa_asistencia("rpc_supabase")
     except Exception as exc:
+        marcar_etapa_asistencia("rpc_supabase")
         codigo = getattr(exc, "code", "")
         if codigo == "23505" or "23505" in str(exc):
-            return jsonify(error="El trabajador ya tiene una entrada abierta. Registra primero su salida."), 409
+            return jsonify(
+                error="Supabase rechazó la entrada por una restricción de unicidad. No la reenvíes con otra operación hasta verificar el UUID y el turno abierto.",
+                codigo="23505",
+            ), 409
         if "PERSONA_NO_AUTORIZADA_PARA_ENTRADA" in str(exc):
-            return jsonify(error="El trabajador ya no está activo o no está autorizado para iniciar una entrada. La operación queda pendiente de revisión."), 409
+            return jsonify(
+                error="El trabajador ya no está activo o no está autorizado para iniciar una entrada. La operación queda pendiente de revisión.",
+                codigo="PERSONA_NO_AUTORIZADA_PARA_ENTRADA",
+            ), 409
         sqlstate, mensaje = diagnostico_error_supabase(exc)
         app.logger.warning(
             "Falló registrar_entrada_asistencia; tipo=%s SQLSTATE=%s mensaje=%r",
@@ -1618,24 +2013,40 @@ def registrar_entrada_asistencia():
         )
         return jsonify(error="No se pudo guardar la entrada. Revisa la conexión e inténtalo de nuevo."), 503
 
-    return jsonify(mensaje="Entrada guardada.", registro=respuesta.data, operacion_id=evento["operacion_id"]), 201
+    excel_sync = sincronizar_operacion_excel(evento["operacion_id"])
+    return jsonify(
+        mensaje="Entrada guardada.", registro=respuesta.data,
+        operacion_id=evento["operacion_id"], excel_sync=excel_sync,
+    ), 201
 
 
 @app.route("/api/asistencia/salida", methods=["POST"])
 def registrar_salida_asistencia():
+    iniciar_medicion_asistencia()
     coordinador, error = verificar_coordinador_api()
+    marcar_etapa_asistencia("autorizacion")
     if error:
         return error
 
     datos = request.get_json(silent=True)
     if not isinstance(datos, dict):
         return jsonify(error="El cuerpo de la solicitud debe ser un objeto JSON válido."), 400
-    persona, error = resolver_persona_asistencia(datos, permitir_inactivo=True)
+    persona, error = resolver_persona_asistencia(datos, permitir_inactivo=True, coordinador_id=coordinador["id"])
+    marcar_etapa_asistencia("consulta_trabajador")
     if error:
         return error
-    if persona.get("perfil") == "coordinador" and persona.get("id") != coordinador.get("id"):
-        return jsonify(error="Un coordinador solo puede cerrar su propia asistencia con su QR."), 403
-    evento, error = validar_evento_offline(datos, "salida", coordinador["id"], persona["id"])
+    selected_record_id = datos.get("registro_asistencia_id")
+    exact_exit_enabled = (os.getenv("ASISTENCIA_SALIDA_EXACTA_ENABLED") or "").strip().lower() in {"1", "true", "yes"}
+    if selected_record_id is not None and not exact_exit_enabled:
+        return jsonify(
+            error="La salida por tramo exacto aún no está habilitada en este servidor.",
+            codigo="SALIDA_EXACTA_NO_DISPONIBLE",
+        ), 409
+    evento, error = validar_evento_offline(
+        datos, "salida", coordinador["id"], persona["id"],
+        registro_asistencia_id=selected_record_id,
+    )
+    marcar_etapa_asistencia("validacion")
     if error:
         return error
 
@@ -1647,21 +2058,45 @@ def registrar_salida_asistencia():
             "p_ubicacion_obtenida": evento["ubicacion_obtenida"],
             "p_operacion_id": evento["operacion_id"], "p_payload_hash": evento["payload_hash"],
         }
-        if evento["observaciones"]:
+        if evento["registro_asistencia_id"] is not None:
+            argumentos.update({
+                "p_registro_asistencia_id": evento["registro_asistencia_id"],
+                "p_observaciones": evento["observaciones"],
+            })
+            funcion = "registrar_salida_asistencia_tramo_v1"
+        elif evento["observaciones"]:
             argumentos["p_observaciones"] = evento["observaciones"]
             funcion = "registrar_salida_asistencia_act07"
         else:
             funcion = "registrar_salida_asistencia_offline"
         respuesta = supabase.rpc(funcion, argumentos).execute()
+        marcar_etapa_asistencia("rpc_supabase")
     except Exception as exc:
+        marcar_etapa_asistencia("rpc_supabase")
         if "NO_HAY_ENTRADA_ABIERTA" in str(exc):
             return jsonify(error="El trabajador no tiene una entrada abierta para cerrar."), 409
         if "SALIDA_ANTERIOR_A_ENTRADA" in str(exc):
             return jsonify(error="La hora de salida es anterior a la entrada. La operación queda pendiente de revisión."), 409
-        app.logger.warning("No se pudo registrar la salida (%s).", type(exc).__name__)
-        return jsonify(error="No se pudo guardar la salida. Revisa la conexión e inténtalo de nuevo."), 503
+        sqlstate, mensaje = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "No se pudo registrar la salida; SQLSTATE=%s mensaje=%r",
+            sqlstate, mensaje,
+        )
+        if mensaje:
+            return jsonify(
+                error=f"Supabase no confirmó la salida: {mensaje}",
+                codigo=sqlstate,
+            ), 409
+        return jsonify(
+            error="No se pudo confirmar la salida por conexión con Supabase. No se registró.",
+            codigo="SUPABASE_UNAVAILABLE",
+        ), 503
 
-    return jsonify(mensaje="Salida guardada.", registro=respuesta.data, operacion_id=evento["operacion_id"]), 200
+    excel_sync = sincronizar_operacion_excel(evento["operacion_id"])
+    return jsonify(
+        mensaje="Salida guardada.", registro=respuesta.data,
+        operacion_id=evento["operacion_id"], excel_sync=excel_sync,
+    ), 200
 
 
 @app.route("/api/visitas-tecnicas/verificar-coordinador", methods=["POST"])
@@ -1763,28 +2198,111 @@ def registrar_visita_tecnica():
         if error:
             return error
         participante_id = operario["id"]
+
     evento, error = validar_evento_offline(
         datos, "visita", coordinador["id"], participante_id, proyecto=proyecto
     )
     if error:
         return error
 
+    # The operation UUID makes retries idempotent before visit identity is
+    # evaluated. A fresh mark only closes an open visit for the same
+    # coordinator, destination, and participant.
+    operation_id_raw = datos.get("operacion_id")
     try:
-        respuesta = supabase.rpc(
-            "registrar_visita_tecnica_offline",
-            {
-                "p_coordinador_id": coordinador["id"],
-                "p_latitud": evento["latitud"],
-                "p_longitud": evento["longitud"],
-                "p_precision_m": evento["precision_m"],
-                "p_ubicacion_obtenida": evento["ubicacion_obtenida"],
-                "p_ocurrio_en": evento["ocurrio_en"],
-                "p_operacion_id": evento["operacion_id"],
-                "p_payload_hash": evento["payload_hash"],
-                "p_proyecto": proyecto,
-                "p_trabajador_id": participante_id,
-            },
-        ).execute()
+        operation_id = str(uuid.UUID(str(operation_id_raw)))
+    except (TypeError, ValueError, AttributeError):
+        operation_id = ""
+    if operation_id:
+        try:
+            already_closed = (
+                supabase.table("visitas_tecnicas")
+                .select("id, coordinador_id, proyecto, salida_ocurrio_en")
+                .eq("salida_operacion_id", operation_id)
+                .eq("coordinador_id", coordinador["id"])
+                .limit(2)
+                .execute()
+            ).data or []
+        except Exception as exc:
+            app.logger.warning("No se pudo validar la operación de salida de visita (%s).", type(exc).__name__)
+            return jsonify(error="No fue posible confirmar el estado de la visita."), 503
+        if len(already_closed) > 1:
+            return jsonify(error="La operación de salida está asociada a más de una visita."), 409
+        if len(already_closed) == 1:
+            return jsonify(
+                mensaje="Salida de visita confirmada en Supabase.",
+                registro=already_closed[0], operacion_id=operation_id, accion="salida",
+            ), 200
+
+        try:
+            already_opened = (
+                supabase.table("visitas_tecnicas")
+                .select("id, coordinador_id, trabajador_id, proyecto, ocurrio_en, idempotency_key, payload_hash")
+                .eq("idempotency_key", operation_id)
+                .eq("coordinador_id", coordinador["id"])
+                .limit(2)
+                .execute()
+            ).data or []
+        except Exception as exc:
+            app.logger.warning("No se pudo validar la operación de entrada de visita (%s).", type(exc).__name__)
+            return jsonify(error="No fue posible confirmar el estado de la visita."), 503
+        if len(already_opened) > 1:
+            return jsonify(error="La operación de entrada está asociada a más de una visita."), 409
+        if len(already_opened) == 1:
+            opened = already_opened[0]
+            if (
+                opened.get("proyecto") != proyecto
+                or opened.get("trabajador_id") != participante_id
+                or opened.get("payload_hash") != evento["payload_hash"]
+            ):
+                return jsonify(error="La clave de idempotencia ya se usó con datos diferentes."), 409
+            return jsonify(
+                mensaje="Entrada de visita confirmada previamente.",
+                registro=opened, operacion_id=operation_id, accion="entrada",
+            ), 200
+
+    try:
+        abiertas = lista_paginada(
+            supabase.table("visitas_tecnicas")
+            .select("id, coordinador_id, trabajador_id, proyecto, ocurrio_en, salida_ocurrio_en, requiere_salida")
+            .eq("coordinador_id", coordinador["id"])
+            .eq("requiere_salida", True)
+            .is_("salida_ocurrio_en", "null")
+            .order("ocurrio_en")
+        )
+    except Exception as exc:
+        app.logger.warning("No se pudieron consultar visitas abiertas para alternar (%s).", type(exc).__name__)
+        return jsonify(error="No fue posible comprobar si ya hay una visita abierta."), 503
+    proyecto_identidad = " ".join(proyecto.split()).casefold()
+    abiertas_coincidentes = [
+        visita for visita in abiertas
+        if " ".join(str(visita.get("proyecto") or "").split()).casefold() == proyecto_identidad
+        and (int(visita["trabajador_id"]) if visita.get("trabajador_id") is not None else None) == participante_id
+    ]
+    if len(abiertas_coincidentes) > 1:
+        return jsonify(
+            error="Hay varias visitas abiertas con el mismo destino y participante. No se cerró ninguna; requiere revisión.",
+            conflicto_identidad=True,
+        ), 409
+    if len(abiertas_coincidentes) == 1:
+        return _confirmar_salida_visita(coordinador, abiertas_coincidentes[0], datos)
+
+    try:
+        argumentos_visita = {
+            "p_coordinador_id": coordinador["id"],
+            "p_latitud": evento["latitud"],
+            "p_longitud": evento["longitud"],
+            "p_precision_m": evento["precision_m"],
+            "p_ubicacion_obtenida": evento["ubicacion_obtenida"],
+            "p_ocurrio_en": evento["ocurrio_en"],
+            "p_operacion_id": evento["operacion_id"],
+            "p_payload_hash": evento["payload_hash"],
+            "p_proyecto": proyecto,
+            "p_trabajador_id": participante_id,
+        }
+        if evento["observaciones"]:
+            argumentos_visita["p_observaciones"] = evento["observaciones"]
+        respuesta = supabase.rpc("registrar_visita_tecnica_offline", argumentos_visita).execute()
     except Exception as exc:
         if "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_DATA" in str(exc):
             return jsonify(error="La clave de idempotencia ya se usó con datos diferentes. Genera una clave nueva para esta visita."), 409
@@ -1795,7 +2313,120 @@ def registrar_visita_tecnica():
         )
         return jsonify(error="No se pudo guardar la visita. Revisa la conexión e inténtalo de nuevo."), 503
 
-    return jsonify(mensaje="Visita técnica guardada.", registro=respuesta.data, operacion_id=evento["operacion_id"]), 201
+    return jsonify(
+        mensaje="Entrada de visita confirmada en Supabase.", registro=respuesta.data,
+        operacion_id=evento["operacion_id"], accion="entrada",
+    ), 201
+
+
+def _confirmar_salida_visita(coordinador, visita, datos):
+    visita_id = int(visita["id"])
+    if not visita.get("requiere_salida"):
+        return jsonify(error="Esta visita no admite cierre desde Asistencia 2.0."), 409
+    evento, error = validar_evento_offline(
+        datos, "visita_salida", coordinador["id"], visita.get("trabajador_id"),
+        proyecto=visita.get("proyecto"),
+    )
+    if error:
+        return error
+    evento["payload_hash"] = hashlib.sha256(
+        json.dumps(
+            {"visita_id": visita_id, "coordinador_id": coordinador["id"],
+             "ocurrio_en": evento["ocurrio_en"], "payload_hash": evento["payload_hash"]},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    try:
+        argumentos_salida = {
+            "p_coordinador_id": coordinador["id"],
+            "p_visita_id": visita_id,
+            "p_ocurrio_en": evento["ocurrio_en"],
+            "p_operacion_id": evento["operacion_id"],
+            "p_payload_hash": evento["payload_hash"],
+        }
+        if evento["observaciones"]:
+            argumentos_salida["p_observaciones"] = evento["observaciones"]
+        respuesta = supabase.rpc("cerrar_visita_tecnica_offline", argumentos_salida).execute()
+    except Exception as exc:
+        mensaje = str(exc)
+        if "VISITA_YA_CERRADA" in mensaje:
+            return jsonify(error="La visita ya fue cerrada por otra operación."), 409
+        if "SALIDA_ANTERIOR_A_ENTRADA" in mensaje:
+            return jsonify(error="La hora de salida no puede ser anterior a la entrada."), 400
+        sqlstate, detalle = diagnostico_error_supabase(exc)
+        app.logger.warning(
+            "Falló cerrar_visita_tecnica_offline; tipo=%s código=%s mensaje=%r",
+            type(exc).__name__, sqlstate, detalle,
+        )
+        return jsonify(error="No se pudo confirmar la salida de la visita."), 503
+    return jsonify(
+        mensaje="Salida de visita confirmada en Supabase.", registro=respuesta.data,
+        operacion_id=evento["operacion_id"], accion="salida",
+    ), 200
+
+
+@app.route("/api/visitas-tecnicas/abiertas", methods=["GET"])
+def listar_visitas_tecnicas_abiertas():
+    coordinador, error = verificar_coordinador_api()
+    if error:
+        return error
+    try:
+        filas = (
+            supabase.table("visitas_tecnicas")
+            .select("id, coordinador_id, trabajador_id, proyecto, ocurrio_en, registrado_en")
+            .eq("coordinador_id", coordinador["id"])
+            .eq("requiere_salida", True)
+            .is_("salida_ocurrio_en", "null")
+            .order("ocurrio_en")
+            .execute()
+        ).data or []
+        ids = sorted({fila["trabajador_id"] for fila in filas if fila.get("trabajador_id") is not None})
+        nombres = {}
+        if ids:
+            personas = (
+                supabase.table("trabajadores")
+                .select("id, nombre")
+                .in_("id", ids)
+                .execute()
+            ).data or []
+            nombres = {int(persona["id"]): persona["nombre"] for persona in personas}
+        for fila in filas:
+            fila["participante_nombre"] = nombres.get(int(fila["trabajador_id"])) if fila.get("trabajador_id") is not None else None
+    except Exception as exc:
+        app.logger.warning("No se pudieron consultar visitas abiertas (%s).", type(exc).__name__)
+        return jsonify(error="No fue posible consultar las visitas abiertas."), 503
+    return jsonify(visitas=filas)
+
+
+@app.route("/api/visitas-tecnicas/<int:visita_id>/salida", methods=["POST"])
+def cerrar_visita_tecnica(visita_id):
+    coordinador, error = verificar_coordinador_api()
+    if error:
+        return error
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict):
+        return jsonify(error="El cuerpo de la solicitud debe ser un objeto JSON válido."), 400
+    try:
+        visita_id = int(visita_id)
+        if visita_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify(error="La visita seleccionada no es válida."), 400
+    try:
+        consulta = (
+            supabase.table("visitas_tecnicas")
+            .select("id, coordinador_id, trabajador_id, proyecto, ocurrio_en, salida_ocurrio_en, requiere_salida")
+            .eq("id", visita_id)
+            .eq("coordinador_id", coordinador["id"])
+            .limit(2)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        app.logger.warning("No se pudo validar la visita para cierre (%s).", type(exc).__name__)
+        return jsonify(error="No fue posible validar la visita seleccionada."), 503
+    if len(consulta) != 1:
+        return jsonify(error="La visita no existe o no pertenece a este coordinador."), 404
+    return _confirmar_salida_visita(coordinador, consulta[0], datos)
 
 
 # =========================================================
@@ -1966,6 +2597,20 @@ def nueva_persona():
         try:
             datos, error = validar_datos_persona()
             if error:
+                if error == "Ya existe una persona con esa identificación.":
+                    cargo = texto_formulario("cargo")
+                    datos_enviados = {
+                        "identificacion": texto_formulario("identificacion"),
+                        "nombre": texto_formulario("nombre"),
+                        "cargo": cargo,
+                        "perfil": CARGOS_PERFIL.get(cargo),
+                        "estado": texto_formulario("estado").lower(),
+                    }
+                    if persona_existente_corresponde_al_reenvio(
+                        datos_enviados, texto_formulario("correo").lower(),
+                    ):
+                        flash("El registro ya se había guardado correctamente. No se creó un duplicado.")
+                        return redirect(url_for("personas"))
                 flash(error)
                 return render_template("persona_form.html", persona=None)
         except Exception:
@@ -2251,5 +2896,9 @@ def cerrar_sesion():
 # 11. EJECUTAR APLICACIÓN
 # =========================================================
 
+from planilla import register_planilla_routes
+register_planilla_routes(app, supabase, requiere_perfil, csrf_token)
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
+
